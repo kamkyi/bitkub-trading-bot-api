@@ -1,0 +1,35 @@
+[project]
+name = "bitkub-trading-bot-api"
+version = "0.1.0"
+description = "Capital-protection-first automated trading backend for Bitkub."
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+filterwarnings = ["ignore::DeprecationWarning"]
+addopts = "-q --strict-markers"
+# The container runs as a non-root user with a read-only /app, so the default
+# in-tree cache directory is not writable there.
+cache_dir = "/tmp/.pytest_cache"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Same reason as pytest's cache_dir above: /app is not writable in the image.
+cache-dir = "/tmp/.ruff_cache"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+ignore = [
+    "B008",      # FastAPI Depends() in defaults is the framework idiom
+    "E501",      # line length is handled by the formatter
+    "ASYNC109",  # `timeout` mirrors redis-py's lock() signature; renaming it
+                 # would make the wrapper diverge from the API it wraps
+]
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_ignores = true
+ignore_missing_imports = true
+plugins = []
