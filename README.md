@@ -147,3 +147,4 @@ private-body symbol ordering that must be confirmed before live trading.
 
 **No withdrawal capability exists in this codebase.** There is no withdrawal
 method on any exchange interface.
+# bitkub-trading-bot-api
