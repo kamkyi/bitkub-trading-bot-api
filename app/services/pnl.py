@@ -19,6 +19,7 @@ from app.core.enums import TradingMode
 from app.db.base import utcnow
 from app.db.models import DailyPnL, Position, Trade
 from app.schemas.trading_settings import TradingSettings
+from app.services import equity
 from app.services.fees import ZERO, infrastructure_cost_for_period, q_money
 
 
@@ -127,6 +128,9 @@ def apply_trade(
     )
     row.daily_loss_limit_hit = row.realized_net_pnl <= -settings.daily_max_loss_thb
     row.protected_floor = compute_protected_floor(row, settings)
+
+    # Realized equity and the high-water mark move with every closed trade.
+    equity.on_trade_closed(session, mode, settings, trade.net_pnl)
     return row
 
 
@@ -179,6 +183,9 @@ def history(
     session: Session, mode: TradingMode, *, days: int = 30
 ) -> list[DailyPnL]:
     since = today_utc() - timedelta(days=days - 1)
+    started = equity.session_started_at(session, mode)
+    if started is not None:
+        since = max(since, started.date())
     return list(
         session.execute(
             select(DailyPnL)
@@ -200,6 +207,9 @@ def performance_metrics(
     if days is not None:
         since = datetime.now(UTC) - timedelta(days=days)
         stmt = stmt.where(Trade.closed_at >= since)
+    started = equity.session_started_at(session, mode)
+    if started is not None:
+        stmt = stmt.where(Trade.closed_at > started)
     trades = list(session.execute(stmt.order_by(Trade.closed_at.asc())).scalars().all())
 
     wins = [t for t in trades if t.net_pnl > 0]
@@ -210,13 +220,13 @@ def performance_metrics(
     fees = sum((t.entry_fee + t.exit_fee for t in trades), ZERO)
     slippage = sum((t.slippage_cost for t in trades), ZERO)
 
-    equity = ZERO
+    running = ZERO
     peak = ZERO
     max_drawdown = ZERO
     for t in trades:
-        equity += t.net_pnl
-        peak = max(peak, equity)
-        max_drawdown = max(max_drawdown, peak - equity)
+        running += t.net_pnl
+        peak = max(peak, running)
+        max_drawdown = max(max_drawdown, peak - running)
 
     win_rate = (Decimal(len(wins)) / Decimal(len(trades)) * 100) if trades else ZERO
     avg_win = (gross_profit / Decimal(len(wins))) if wins else ZERO

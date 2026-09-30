@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DbSession, require_csrf
-from app.core.enums import Timeframe
+from app.core.enums import PolicyMode, Timeframe
 from app.core.errors import NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.db.base import utcnow
@@ -36,6 +36,8 @@ class BacktestRequest(BaseModel):
     days: int = Field(default=30, ge=1, le=365)
     initial_capital: Decimal = Field(default=Decimal("50000"), gt=0)
     max_bars: int = Field(default=5000, ge=100, le=20000)
+    # LEGACY reproduces the existing backtest; AUTO/MANUAL use the adaptive policy.
+    policy: PolicyMode = PolicyMode.LEGACY
 
 
 @router.get("")
@@ -122,6 +124,7 @@ async def create_backtest(
                     initial_capital=payload.initial_capital,
                     strategy_name=payload.strategy,
                     max_bars=payload.max_bars,
+                    policy=payload.policy,
                 ),
             )
             record = session.get(Backtest, backtest_id)

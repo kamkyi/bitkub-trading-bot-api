@@ -189,6 +189,13 @@ def position_summary(position: Position, price: Decimal | None = None) -> dict[s
     mark = price if price is not None else position.last_price
     unrealized = position.unrealized_pnl(mark)
     entry = position.avg_entry_price
+    initial_cost_basis = q_money((position.initial_base_qty or ZERO) * entry)
+    market_value = q_money((position.base_qty or ZERO) * (mark or ZERO))
+    remaining_fraction = (
+        (position.base_qty / position.initial_base_qty * Decimal("100"))
+        if position.initial_base_qty > 0
+        else ZERO
+    )
     unrealized_pct = (
         (unrealized / (entry * position.base_qty) * Decimal("100"))
         if entry > 0 and position.base_qty > 0
@@ -205,7 +212,15 @@ def position_summary(position: Position, price: Decimal | None = None) -> dict[s
         "avg_entry_price": str(entry),
         "current_price": str(mark) if mark is not None else None,
         "cost_basis": str(position.cost_basis),
-        "gross_exposure": str(q_money(position.gross_exposure)),
+        # Explicit calculation fields keep the UI from having to infer whether
+        # cost means the original entry or the capital still deployed.
+        "initial_cost_basis": str(initial_cost_basis),
+        "remaining_cost_basis": str(position.cost_basis),
+        "market_value": str(market_value),
+        "gross_exposure": str(market_value),
+        "remaining_fraction_pct": str(q_money(remaining_fraction)),
+        "price_source": "REFERENCE" if price is not None else ("STORED" if mark is not None else "UNAVAILABLE"),
+        "last_price_at": position.last_price_at.isoformat() if position.last_price_at else None,
         "entry_fees": str(position.entry_fees),
         "exit_fees": str(position.exit_fees),
         "realized_pnl": str(position.realized_pnl),
@@ -221,6 +236,12 @@ def position_summary(position: Position, price: Decimal | None = None) -> dict[s
         "opened_at": position.opened_at.isoformat() if position.opened_at else None,
         "closed_at": position.closed_at.isoformat() if position.closed_at else None,
         "exit_reason": position.exit_reason,
+        # adaptive risk (additive)
+        "exit_policy": position.exit_policy,
+        "exit_stage": position.exit_stage,
+        "policy_mode": (position.risk_plan or {}).get("policy_mode", "LEGACY"),
+        "risk_decision_id": position.risk_decision_id,
+        "settings_version": position.settings_version,
     }
 
 

@@ -9,7 +9,7 @@ choose to ignore.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -26,7 +26,7 @@ from app.db.session import run_db, run_sync
 from app.exchanges.base import OrderBook, Ticker
 from app.exchanges.bitkub import symbols as sym
 from app.exchanges.bitkub.public import BitkubMarketDataClient
-from app.services import candle_store
+from app.services import candle_store, market_rules
 
 logger = get_logger(__name__)
 
@@ -59,6 +59,9 @@ class MarketDataService:
     def __init__(self, client: BitkubMarketDataClient | None = None) -> None:
         self._client = client or BitkubMarketDataClient()
         self._tickers: dict[str, Ticker] = {}
+        # REST tickers omit isFrozen, so their newer price timestamps must not
+        # make an old WebSocket freeze look recently observed.
+        self._frozen_observed_at: dict[str, datetime] = {}
         self._tickers_fetched_at: datetime | None = None
         self._orderbooks: dict[str, OrderBook] = {}
         self._last_error: str | None = None
@@ -74,7 +77,30 @@ class MarketDataService:
 
     async def refresh_markets(self) -> int:
         """Pull the exchange symbol catalogue into the ``markets`` table."""
+        requested_at = datetime.now(UTC)
         markets = await self._client.get_markets()
+
+        # A complete, newer symbols response can reconcile a frozen ticker.
+        # Unknown/missing fields never clear a freeze, and a WS update received
+        # during the request remains authoritative.
+        for info in markets:
+            current = self._tickers.get(info.symbol)
+            observed_at = self._frozen_observed_at.get(info.symbol)
+            if current is None or (observed_at is not None and observed_at > requested_at):
+                continue
+            raw = info.raw
+            if not isinstance(raw, dict):
+                continue
+            buy, sell = raw.get("freeze_buy"), raw.get("freeze_sell")
+            if not isinstance(buy, bool) or not isinstance(sell, bool):
+                continue
+            status = info.status.lower()
+            if (status == "active" and not buy and not sell
+                    and (observed_at is None
+                         or (requested_at - observed_at).total_seconds() > 120)):
+                self._tickers[info.symbol] = replace(current, is_frozen=False)
+            elif status != "active" or buy or sell:
+                self._tickers[info.symbol] = replace(current, is_frozen=True)
 
         def _persist(session: Session) -> int:
             existing = {
@@ -92,6 +118,8 @@ class MarketDataService:
                 row.price_step = info.price_step
                 row.quantity_step = info.quantity_step
                 row.raw = info.raw
+                # Bitkub reports the minimum order value per market (THB).
+                row.min_order_thb = market_rules.parse(info.symbol, info.raw).min_quote_thb
             return len(markets)
 
         written = await run_db(_persist)
@@ -102,8 +130,18 @@ class MarketDataService:
 
     async def refresh_tickers(self, symbols: list[str] | None = None) -> dict[str, Ticker]:
         """One request refreshes every ticker; cheaper than per-symbol calls."""
+        requested_at = datetime.now(UTC)
         tickers = await self._client.get_tickers()
-        self._tickers = tickers
+        # REST does not report the frozen flag; keep the last websocket value so a
+        # REST refresh cannot silently clear a frozen market.
+        for symbol, ticker in tickers.items():
+            previous = self._tickers.get(symbol)
+            if previous is not None and previous.fetched_at > requested_at:
+                tickers[symbol] = previous
+                continue
+            if ticker.is_frozen is None and previous is not None and previous.is_frozen is not None:
+                tickers[symbol] = replace(ticker, is_frozen=previous.is_frozen)
+        self._tickers.update(tickers)
         self._tickers_fetched_at = datetime.now(UTC)
 
         wanted = {sym.normalize(s) for s in symbols} if symbols else None
@@ -139,9 +177,34 @@ class MarketDataService:
         return self._tickers.get(sym.normalize(symbol))
 
     def apply_ws_ticker(self, ticker: Ticker) -> None:
-        """Called by the websocket consumer; keeps the in-memory view hot."""
+        """Called by the websocket consumer; keeps the in-memory view hot.
+
+        ``is_frozen=None`` means the message did not report the flag: the cached
+        value is kept (a freeze is never cleared by silence) but it does not
+        count as a new observation for the unfreeze window.
+        """
+        if ticker.is_frozen is not None:
+            self._frozen_observed_at[ticker.symbol] = ticker.fetched_at
+        else:
+            previous = self._tickers.get(ticker.symbol)
+            if previous is not None and previous.is_frozen is not None:
+                ticker = replace(ticker, is_frozen=previous.is_frozen)
         self._tickers[ticker.symbol] = ticker
         self._tickers_fetched_at = ticker.fetched_at
+
+    def frozen_symbols(self) -> list[str]:
+        """Symbols currently treated as frozen (entries blocked)."""
+        return sorted(s for s, t in self._tickers.items() if t.is_frozen)
+
+    def stale_symbols(self, symbols: list[str], max_age_seconds: int) -> list[str]:
+        """Symbols whose cached price is missing or older than ``max_age_seconds``."""
+        now = datetime.now(UTC)
+        stale = []
+        for symbol in symbols:
+            ticker = self._tickers.get(sym.normalize(symbol))
+            if ticker is None or (now - ticker.fetched_at).total_seconds() > max_age_seconds:
+                stale.append(symbol)
+        return stale
 
     # -- order book ----------------------------------------------------------
 

@@ -169,6 +169,22 @@ def save(
     session.add(new_row)
     session.flush()
 
+    # Moving the capital base is neither profit nor drawdown: shift the equity
+    # baseline and high-water mark of every tracked mode by the same delta.
+    delta = candidate.allocated_capital_thb - current.allocated_capital_thb
+    if delta != 0:
+        from app.core.enums import TradingMode
+        from app.db.models import RiskStateRow
+        from app.services import equity
+
+        tracked = session.execute(select(RiskStateRow.mode)).scalars().all()
+        for mode in tracked:
+            equity.record_capital_adjustment(
+                session, TradingMode(mode), candidate, delta,
+                reason="ALLOCATION_CHANGED", actor=actor,
+                note=f"allocated_capital_thb {current.allocated_capital_thb} -> {candidate.allocated_capital_thb}",
+            )
+
     audit.record(
         session,
         AuditEvent.CONFIG_CHANGED,

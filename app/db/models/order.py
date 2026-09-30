@@ -21,11 +21,17 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.enums import OrderStatus
 from app.db.base import Base, utcnow
+
+LIVE_ENTRY_WHERE = (
+    "intent = 'ENTRY' AND status IN "
+    "('new', 'submitted', 'open', 'partial_fill', 'unknown', 'reconciling')"
+)
 
 
 class Order(Base):
@@ -33,6 +39,16 @@ class Order(Base):
     __table_args__ = (
         UniqueConstraint("client_order_id", name="uq_orders_client_order_id"),
         UniqueConstraint("idempotency_key", name="uq_orders_idempotency_key"),
+        # At most ONE live entry order per symbol per mode. Durable across a
+        # Redis outage and across repeated scans creating new signal ids.
+        Index(
+            "uq_orders_one_live_entry_per_symbol",
+            "mode",
+            "symbol",
+            unique=True,
+            postgresql_where=text(LIVE_ENTRY_WHERE),
+            sqlite_where=text(LIVE_ENTRY_WHERE),
+        ),
         Index("ix_orders_symbol_status", "symbol", "status"),
         Index("ix_orders_mode_created", "mode", "created_at"),
         Index("ix_orders_status_mode", "status", "mode"),
@@ -75,6 +91,14 @@ class Order(Base):
 
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     raw_response: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+    # -- adaptive risk / lifecycle (additive) --------------------------------
+    # Safe category (OrderErrorCode) shown to users instead of raw error text.
+    error_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    risk_decision_id: Mapped[int | None] = mapped_column(
+        ForeignKey("risk_decisions.id", ondelete="SET NULL"), nullable=True
+    )
+    settings_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     fills: Mapped[list[OrderFill]] = relationship(
         back_populates="order", cascade="all, delete-orphan", lazy="selectin"

@@ -157,8 +157,9 @@ class BitkubTradingClient(ExchangeTradingClient):
         canonical = sym.normalize(symbol)
         payload: dict[str, Any] = {
             "sym": sym.to_private_body(canonical),
-            "amt": float(amount),
-            "rat": float(rate),
+            # Exact decimals (see auth.encode_body) — never float.
+            "amt": amount,
+            "rat": rate,
             "typ": order_type.value,
             "client_id": client_order_id,
         }

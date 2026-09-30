@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
@@ -10,17 +9,16 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import AdminUser, CurrentUser, DbSession, require_csrf
 from app.core.config import settings as env
-from app.core.enums import AuditEvent, Severity, TradingMode
+from app.core.enums import AuditEvent, BotState, PolicyMode, TradingMode
 from app.core.errors import ConflictError, ValidationError
 from app.schemas.trading_settings import TradingSettings
-from app.services import audit, settings_service
+from app.services import audit, bot_state, paper_session, settings_service
 from app.services.execution.factory import effective_mode
-from app.services.execution.paper import PaperOrderExecutionService
 from app.services.strategy import registry as strategy_registry
 
 router = APIRouter(tags=["settings"])
 
-RESET_CONFIRMATION = "RESET PAPER WALLET"
+SESSION_RESET_CONFIRMATION = "RESET PAPER TRADING"
 
 
 class SettingsPatch(BaseModel):
@@ -31,9 +29,8 @@ class SettingsPatch(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
-class PaperResetRequest(BaseModel):
+class PaperSessionResetRequest(BaseModel):
     confirmation: str
-    initial_balance_thb: Decimal | None = Field(default=None, gt=0)
 
 
 @router.get("/settings")
@@ -54,6 +51,7 @@ def get_settings(db: DbSession, _user: CurrentUser) -> dict[str, Any]:
             "trading_mode": env.trading_mode.value,
             "effective_mode": effective_mode().value,
             "live_trading_enabled": env.live_trading_enabled,
+            "adaptive_policy_live_allowed": env.adaptive_policy_live_allowed,
             "require_live_resume_confirmation": env.require_live_resume_confirmation,
             "exchange_credentials_configured": env.has_exchange_credentials,
             "market_data_staleness_seconds": env.market_data_staleness_seconds,
@@ -76,6 +74,19 @@ def update_settings(
     note = data.pop("note", None)
     if not data:
         raise ValidationError("No settings fields were supplied.")
+
+    # The adaptive policy may only be selected for LIVE when the operator has
+    # enabled it on the server. The dashboard cannot switch LIVE on its own.
+    if (
+        "live_policy" in data
+        and str(data["live_policy"]).upper() != PolicyMode.LEGACY.value
+        and not env.adaptive_policy_live_allowed
+    ):
+        raise ValidationError(
+            "The adaptive policy cannot be selected for LIVE trading: ADAPTIVE_POLICY_LIVE_ALLOWED "
+            "is not enabled on the server. Validate it in PAPER first, then enable it deliberately.",
+            details={"field": "live_policy"},
+        )
 
     if "selected_strategy" in data and data["selected_strategy"] not in strategy_registry.names():
         raise ValidationError(
@@ -117,34 +128,41 @@ def settings_schema(_user: CurrentUser) -> dict[str, Any]:
     return TradingSettings.model_json_schema()
 
 
-@router.post("/settings/paper-wallet/reset")
-def reset_paper_wallet(
-    payload: PaperResetRequest, request: Request, db: DbSession, user: AdminUser
+@router.post("/settings/paper-session/reset")
+async def reset_paper_session(
+    payload: PaperSessionResetRequest, request: Request, db: DbSession, user: AdminUser
 ) -> dict[str, Any]:
-    """Reset the virtual wallet. Refused outside paper mode."""
+    """Start a completely fresh PAPER session (see ``services.paper_session``).
+
+    Open PAPER positions and pending PAPER orders are abandoned, not required to
+    be closed first. This deliberately does not exist for LIVE. The bot must be
+    paused so no new entry starts while the session is replaced.
+    """
     require_csrf(request)
     if effective_mode() is not TradingMode.PAPER:
-        raise ConflictError("The paper wallet can only be reset while running in paper mode.")
-    if payload.confirmation.strip() != RESET_CONFIRMATION:
-        raise ValidationError(f"Confirmation text must be exactly '{RESET_CONFIRMATION}'.")
+        raise ConflictError("A trading-session reset is only available in paper mode.")
+    if payload.confirmation.strip() != SESSION_RESET_CONFIRMATION:
+        raise ValidationError(f"Confirmation text must be exactly '{SESSION_RESET_CONFIRMATION}'.")
 
-    cfg = settings_service.load(db)
-    amount = payload.initial_balance_thb or cfg.paper_initial_balance_thb
-    PaperOrderExecutionService.reset_wallet(db, amount)
-    audit.record(
-        db,
-        AuditEvent.PAPER_WALLET_RESET,
-        f"Paper wallet reset to {amount:,.2f} THB by {user.username}.",
-        actor=user.username,
-        severity=Severity.WARNING,
-        mode=TradingMode.PAPER.value,
-        data={"initial_balance_thb": str(amount)},
-    )
-    db.commit()
+    runtime = bot_state.get_state(db)
+    if runtime.state != BotState.PAUSED.value:
+        raise ConflictError("Pause the bot before resetting the paper trading session.")
+
+    from app.runtime.engine import engine
+
+    # Exits keep running while paused; hold the engine's position lock so the
+    # reset never interleaves with an exit that is being executed.
+    async with engine.positions_lock:
+        cfg = settings_service.load(db)
+        summary = paper_session.reset(db, TradingMode.PAPER, cfg, actor=user.username)
+        db.commit()
     return {
         "reset": True,
-        "balance_thb": str(amount),
-        "note": "Trading history, positions and audit logs were NOT deleted.",
+        "mode": TradingMode.PAPER.value,
+        **summary.to_dict(),
+        "daily_controls_reset": True,
+        "bot_state": runtime.state,
+        "note": "Old records were kept as history. The bot remains paused; start it to trade.",
     }
 
 

@@ -91,6 +91,11 @@ class IndicatorSnapshot:
     resistance: float | None = None
     volatility_pct_20: float | None = None
     breakout: dict[str, Any] = field(default_factory=dict)
+    # Adaptive-policy inputs (additive): current ATR relative to its own
+    # trailing 100-bar median (spike/contraction), and the mean share of each
+    # bar's range that is wick rather than body over 20 bars (noise).
+    atr_ratio_100: float | None = None
+    wick_ratio_20: float | None = None
 
     # -- derived, expressed as explicit booleans the strategy can cite --------
     @property
@@ -189,6 +194,13 @@ class IndicatorEngine:
         snapshot.atr14 = _f(atr_series.iloc[-1])
         if snapshot.atr14 is not None and snapshot.last_close:
             snapshot.atr_pct = snapshot.atr14 / snapshot.last_close * 100.0
+        atr_median = atr_series.rolling(100, min_periods=50).median().iloc[-1]
+        if snapshot.atr14 is not None and _f(atr_median):
+            snapshot.atr_ratio_100 = snapshot.atr14 / float(atr_median)
+        bar_range = (high - low).astype(float)
+        body = (close - frame["open"]).abs().astype(float)
+        wick = ((bar_range - body) / bar_range.where(bar_range > 0)).rolling(20, min_periods=20).mean()
+        snapshot.wick_ratio_20 = _f(wick.iloc[-1])
 
         snapshot.volume_ma20 = _f(core.volume_ma(volume, 20).iloc[-1])
         snapshot.volume_ratio = _f(core.volume_ratio(volume, 20).iloc[-1])

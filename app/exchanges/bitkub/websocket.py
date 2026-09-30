@@ -20,6 +20,7 @@ import contextlib
 import json
 import random
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -37,6 +38,9 @@ logger = get_logger(__name__)
 TickerCallback = Callable[[Ticker], Awaitable[None]]
 
 MAX_BACKOFF_SECONDS = 60.0
+# Match the default position protection interval so the dashboard does not
+# present a stale WebSocket price as fresh. Quiet books may need REST fallback.
+SILENT_AFTER_SECONDS = 10
 
 
 class BitkubWebSocketClient:
@@ -58,6 +62,10 @@ class BitkubWebSocketClient:
         self._last_message_at: datetime | None = None
         self._reconnects = 0
         self._latest: dict[str, Ticker] = {}
+        self._messages = 0
+        self._tickers_applied = 0
+        self._ignored = 0
+        self._parse_failures = 0
 
     # -- introspection -------------------------------------------------------
 
@@ -70,12 +78,31 @@ class BitkubWebSocketClient:
         return dict(self._latest)
 
     def status(self) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        silent = [
+            s for s in self._symbols
+            if s not in self._latest
+            or (now - self._latest[s].fetched_at).total_seconds() > SILENT_AFTER_SECONDS
+        ]
+        last_ticker = max((t.fetched_at for t in self._latest.values()), default=None)
         return {
             "enabled": settings.bitkub_enable_websocket,
             "connected": self._connected,
+            # Connected is not enough: prices must actually be arriving and parsing.
+            "receiving": self._connected and last_ticker is not None
+            and (now - last_ticker).total_seconds() <= SILENT_AFTER_SECONDS,
             "symbols": self._symbols,
             "reconnects": self._reconnects,
             "last_message_at": self._last_message_at.isoformat() if self._last_message_at else None,
+            "last_ticker_at": last_ticker.isoformat() if last_ticker else None,
+            "messages_received": self._messages,
+            "tickers_applied": self._tickers_applied,
+            "ignored_messages": self._ignored,
+            "parse_failures": self._parse_failures,
+            # Bitkub only pushes a ticker when that market's book changes, so a quiet
+            # symbol is normal; its price then comes from the REST refresh.
+            "silent_symbols": silent,
+            "frozen_symbols": sorted(s for s, t in self._latest.items() if t.is_frozen),
         }
 
     def stream_url(self) -> str:
@@ -149,29 +176,31 @@ class BitkubWebSocketClient:
             await asyncio.sleep(delay * (0.7 + random.random() * 0.6))
 
     async def _handle_message(self, raw: str | bytes) -> None:
+        self._messages += 1
         try:
             message = json.loads(raw)
         except (ValueError, TypeError):
+            self._parse_failures += 1
             logger.debug("bitkub.ws_malformed_message")
             return
         if not isinstance(message, dict):
+            self._parse_failures += 1
             return
 
         self._last_message_at = datetime.now(UTC)
-        stream = str(message.get("stream") or "")
-        if ".ticker." not in stream:
+        stream = message.get("stream")
+        if not isinstance(stream, str) or not stream.lower().startswith("market.ticker."):
+            self._ignored += 1
             return
 
-        raw_symbol = message.get("sym")
-        if not raw_symbol:
-            return
-        try:
-            symbol = sym.normalize(str(raw_symbol))
-        except ValueError:
+        symbol = _ticker_symbol(stream)
+        if symbol is None or symbol not in self._symbols:
+            self._ignored += 1
             return
 
         last = to_decimal(message.get("last"))
         if last is None or last <= 0:
+            self._parse_failures += 1
             return
 
         ticker = Ticker(
@@ -185,13 +214,55 @@ class BitkubWebSocketClient:
             high_24h=to_decimal(message.get("high24hr") or message.get("high_24_hr")),
             low_24h=to_decimal(message.get("low24hr") or message.get("low_24_hr")),
             fetched_at=self._last_message_at,
+            is_frozen=_flag(message.get("isFrozen")),
         )
-        self._latest[symbol] = ticker
+        # The client's own view never lets a missing flag clear a freeze. The
+        # consumer gets the raw observation (None = not reported) so it can tell
+        # a real exchange report from a carried-over value.
+        previous = self._latest.get(symbol)
+        shown = ticker
+        if ticker.is_frozen is None and previous is not None and previous.is_frozen is True:
+            shown = replace(ticker, is_frozen=True)
+        self._latest[symbol] = shown
+        self._tickers_applied += 1
         if self._on_ticker is not None:
             try:
                 await self._on_ticker(ticker)
             except Exception:  # noqa: BLE001 - a bad consumer must not kill the socket
                 logger.exception("bitkub.ws_callback_failed", extra={"symbol": symbol})
+
+
+def _ticker_symbol(stream: str) -> str | None:
+    """Canonical symbol of a ticker message.
+
+    Real payloads carry no ``sym`` field (verified 2026-09-27); the symbol is the
+    last part of the stream name, e.g. ``market.ticker.thb_btc`` -> ``BTC_THB``.
+    """
+    parts = stream.split(".")
+    if len(parts) != 3 or parts[0].lower() != "market" or parts[1].lower() != "ticker":
+        return None
+    value = parts[2]
+    halves = value.split("_")
+    if len(halves) != 2 or not all(part.isascii() and part.isalnum() for part in halves):
+        return None
+    try:
+        symbol = sym.normalize(value)
+        # The subscribed stream is QUOTE_BASE; do not silently accept a
+        # malformed stream, even if an unrelated legacy sym field is present.
+        return symbol if sym.to_websocket_stream_symbol(symbol) == value.lower() else None
+    except ValueError:
+        return None
+
+
+def _flag(value: Any) -> bool | None:
+    """Bitkub documents 0 as active; any positive integer is frozen."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value >= 0:
+        return value != 0
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value) != 0
+    return None
 
 
 __all__ = ["BitkubWebSocketClient", "Decimal"]

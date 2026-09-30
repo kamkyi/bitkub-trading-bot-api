@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     trading_mode: TradingMode = TradingMode.PAPER
     live_trading_enabled: bool = False
     require_live_resume_confirmation: bool = True
+    # The adaptive (AUTO/MANUAL) risk & exit policy may only govern LIVE orders
+    # when this is true AND the runtime setting selects it. Shell-only, like
+    # LIVE_TRADING_ENABLED: a dashboard session cannot turn it on.
+    adaptive_policy_live_allowed: bool = False
 
     paper_initial_balance_thb: Decimal = Decimal("50000")
 

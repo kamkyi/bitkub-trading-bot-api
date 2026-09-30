@@ -19,14 +19,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings as env
-from app.core.enums import OrderSide, OrderStatus, TradingMode
+from app.core.enums import AuditEvent, OrderSide, OrderStatus, TradingMode
 from app.core.logging import get_logger
 from app.db.session import run_db
 from app.exchanges.bitkub import symbols as sym
-from app.services import bot_state
+from app.services import audit, bot_state
 from app.services.execution.base import OrderExecutionService
 from app.services.execution.bitkub_live import BitkubOrderExecutionService
-from app.services.fees import ZERO
 
 logger = get_logger(__name__)
 
@@ -43,8 +42,15 @@ async def reconcile(
         "discrepancies": [],
         "actions": [],
     }
+    await run_db(
+        lambda s: audit.record(
+            s, AuditEvent.RECONCILIATION_STARTED, f"Reconciliation started ({mode.value}).",
+            actor=actor, mode=mode.value,
+        )
+    )
 
-    non_terminal = await run_db(_load_non_terminal_orders)
+    # Only this mode's orders: paper reconciliation must never touch a live order.
+    non_terminal = await run_db(lambda s: _load_non_terminal_orders(s, mode))
     report["checks"]["non_terminal_orders"] = len(non_terminal)
 
     open_positions = await run_db(lambda s: _load_open_positions(s, mode))
@@ -79,6 +85,15 @@ async def reconcile(
 
     if report.get("ok"):
         await run_db(lambda s: bot_state.mark_reconciled(s, report, actor=actor))
+        await run_db(
+            lambda s: audit.record(
+                s, AuditEvent.RECONCILIATION_COMPLETED,
+                f"Reconciliation completed ({mode.value}): {len(report['discrepancies'])} "
+                f"discrepancy(ies), {len(report['actions'])} action(s).",
+                actor=actor, mode=mode.value,
+                data={"discrepancies": report["discrepancies"], "actions": report["actions"]},
+            )
+        )
         logger.info(
             "reconciliation.completed",
             extra={"mode": mode.value, "discrepancies": len(report["discrepancies"])},
@@ -112,29 +127,56 @@ async def _reconcile_live(
     report["checks"]["wallet_balance_known"] = True
     report["checks"]["quote_balance"] = str(balance)
 
-    # Re-read every order the database thinks is still live.
+    # Re-read every order the database thinks is still live — including any
+    # whose outcome is UNKNOWN. Fills discovered here are settled into
+    # positions and trades; nothing is assumed to have failed.
+    unresolved: list[dict[str, Any]] = []
     for order in non_terminal:
-        if not order["exchange_order_id"]:
-            report["discrepancies"].append(
-                {
-                    "type": "order_without_exchange_id",
+        if order["status"] == OrderStatus.NEW.value:
+            # Persisted but never submitted (a crash before sending): safe to close.
+            await run_db(lambda s, oid=order["id"]: _close_interrupted(s, oid, "Created but never sent."))
+            report["actions"].append(f"Closed unsent order {order['id']} ({order['symbol']}).")
+            continue
+
+        exchange_id = order["exchange_order_id"]
+        if not exchange_id:
+            try:
+                found = await _find_by_client_id(executor, order)
+            except Exception as exc:  # noqa: BLE001
+                out["ok"] = False
+                out["blocked_reason"] = (
+                    f"Open orders for {order['symbol']} could not be read ({type(exc).__name__}); "
+                    "an order with unknown outcome cannot be located. Refusing to resume blind."
+                )
+                return out
+            if found is None:
+                unresolved.append(order)
+                report["discrepancies"].append({
+                    "type": "unresolved_unknown_order",
                     "order_id": order["id"],
                     "symbol": order["symbol"],
-                    "note": "Submitted but no exchange id was recorded; may or may not exist.",
-                }
-            )
-            continue
+                    "client_order_id": order["client_order_id"],
+                    "status": order["status"],
+                    "note": (
+                        "No exchange id was recorded and the order is not among open orders. "
+                        "It may have filled and closed, or never arrived. Check the Bitkub "
+                        "order history and resolve it manually."
+                    ),
+                })
+                continue
+            exchange_id = found.exchange_order_id
+
         try:
-            state = await executor.fetch_order(
-                order["symbol"], order["exchange_order_id"], OrderSide(order["side"])
-            )
+            state = await executor.fetch_order(order["symbol"], exchange_id, OrderSide(order["side"]))
         except Exception as exc:  # noqa: BLE001
             out["ok"] = False
             out["blocked_reason"] = (
-                f"Order {order['exchange_order_id']} on {order['symbol']} could not be read "
+                f"Order {exchange_id} on {order['symbol']} could not be read "
                 f"from the exchange ({type(exc).__name__}); refusing to resume blind."
             )
             return out
+        if not state.exchange_order_id:
+            state.exchange_order_id = exchange_id
         if state.status != OrderStatus(order["status"]):
             report["discrepancies"].append(
                 {
@@ -146,11 +188,19 @@ async def _reconcile_live(
                     "exchange_filled_base": str(state.filled_base_qty),
                 }
             )
-            await run_db(lambda s, o=order, st=state: _sync_order(s, o["id"], st))
-            report["actions"].append(
-                f"Synced order {order['id']} ({order['symbol']}) to exchange status "
-                f"{state.status.value}."
-            )
+        actions = await run_db(lambda s, o=order, st=state: _apply_exchange_state(s, o["id"], st))
+        report["actions"].append(
+            f"Synced order {order['id']} ({order['symbol']}) to exchange status {state.status.value}."
+        )
+        report["actions"].extend(actions)
+
+    if unresolved:
+        out["ok"] = False
+        out["blocked_reason"] = (
+            f"{len(unresolved)} order(s) have an unknown outcome and could not be located at the "
+            "exchange. New orders stay blocked until each is resolved manually."
+        )
+        return out
 
     # Compare held base quantities against the exchange wallet.
     if isinstance(executor, BitkubOrderExecutionService):
@@ -197,11 +247,13 @@ async def _reconcile_live(
 # --- database helpers ---------------------------------------------------------
 
 
-def _load_non_terminal_orders(session: Session) -> list[dict[str, Any]]:
+def _load_non_terminal_orders(session: Session, mode: TradingMode) -> list[dict[str, Any]]:
     from app.db.models import Order
 
     terminal = {s.value for s in OrderStatus if s.is_terminal}
-    rows = session.execute(select(Order).where(Order.status.notin_(list(terminal)))).scalars().all()
+    rows = session.execute(
+        select(Order).where(Order.status.notin_(list(terminal)), Order.mode == mode.value)
+    ).scalars().all()
     return [
         {
             "id": o.id,
@@ -209,6 +261,7 @@ def _load_non_terminal_orders(session: Session) -> list[dict[str, Any]]:
             "side": o.side,
             "status": o.status,
             "exchange_order_id": o.exchange_order_id,
+            "client_order_id": o.client_order_id,
             "mode": o.mode,
         }
         for o in rows
@@ -231,32 +284,63 @@ def _load_open_positions(session: Session, mode: TradingMode) -> list[dict[str, 
 
 
 def _fail_stale_orders(session: Session, order_ids: list[int]) -> None:
-    from app.db.base import utcnow
-    from app.db.models import Order
-
+    """Paper only: paper orders settle synchronously, so a non-terminal one is a
+    crash artefact, not a live exchange state."""
     for order_id in order_ids:
-        order = session.get(Order, order_id)
-        if order is None:
-            continue
-        order.status = OrderStatus.FAILED.value
-        order.error = "Interrupted by a restart before completion; marked failed on reconciliation."
-        order.closed_at = utcnow()
+        _close_interrupted(
+            session, order_id,
+            "Interrupted by a restart before completion; marked failed on reconciliation.",
+        )
 
 
-def _sync_order(session: Session, order_id: int, state: Any) -> None:
-    from app.db.base import utcnow
+def _close_interrupted(session: Session, order_id: int, message: str) -> None:
+    from app.core.enums import OrderErrorCode
     from app.db.models import Order
+    from app.services import order_state
+
+    order = session.get(Order, order_id)
+    if order is None or OrderStatus(order.status).is_terminal:
+        return
+    order.error = message
+    order.error_code = OrderErrorCode.INTERRUPTED.value
+    order_state.transition(
+        session, order, OrderStatus.FAILED, reason_code=OrderErrorCode.INTERRUPTED.value,
+        detail=message, reconciliation_override=True,
+    )
+
+
+def _apply_exchange_state(session: Session, order_id: int, state: Any) -> list[str]:
+    """Move the order to what the exchange reports and settle any new fills."""
+    from app.db.models import Order
+    from app.services import order_state, settings_service
+    from app.services.order_manager import settle_reconciled_fills
 
     order = session.get(Order, order_id)
     if order is None:
-        return
-    order.status = state.status.value
-    order.filled_base_qty = state.filled_base_qty or ZERO
-    order.filled_quote_amount = state.filled_quote_amount or ZERO
-    order.avg_fill_price = state.avg_fill_price
-    order.fee_paid = state.fee or ZERO
-    if state.status.is_terminal:
-        order.closed_at = utcnow()
+        return []
+    mode = TradingMode(order.mode)
+    current = OrderStatus(order.status)
+    if current is OrderStatus.UNKNOWN:
+        order_state.transition(session, order, OrderStatus.RECONCILING, reason_code="RECONCILING")
+    actions = settle_reconciled_fills(session, order, state, settings_service.load(session), mode)
+    target = state.status
+    if target is not OrderStatus(order.status):
+        order_state.transition(
+            session, order, target, reason_code="RECONCILED",
+            detail=f"Exchange reports {target.value}.", reconciliation_override=True,
+        )
+    return actions
+
+
+async def _find_by_client_id(executor: OrderExecutionService, order: dict[str, Any]):  # noqa: ANN202
+    """Locate an order that has no recorded exchange id among open orders."""
+    open_orders = getattr(executor, "open_orders", None)
+    if open_orders is None or not order.get("client_order_id"):
+        return None
+    for candidate in await open_orders(order["symbol"]):
+        if candidate.client_order_id == order["client_order_id"]:
+            return candidate
+    return None
 
 
 def requires_credentials_for_live() -> bool:

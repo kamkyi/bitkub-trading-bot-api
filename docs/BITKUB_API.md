@@ -187,6 +187,21 @@ error that leads to unmanaged risk.
 1. `BITKUB_PRIVATE_SYMBOL_FORMAT` — see §3. **Unverified.**
 2. Minimum order size and price/quantity precision per market, against
    `/api/v3/market/symbols`, using the smallest possible real order.
+   What the bot currently relies on (see `app/services/market_rules.py`):
+   - `min_quote_size` — minimum order value in THB, enforced on every buy.
+     Observed: 10 for BTC/ETH/KUB, **200 for PEPE**. Entries below it are refused.
+   - `quote_quantity_scale` — THB decimals; buy amounts are floored to it.
+   - `base_quantity_scale` — base-asset decimals; sell quantities are floored
+     to it (8 for BTC, 1 for PEPE). **Unverified** that this is the field the
+     order endpoint validates against.
+   - `freeze_buy` / `freeze_sell` / `status` — any freeze, or a non-active
+     status, blocks new entries.
+   - **`quantity_step` is deliberately NOT enforced.** For BTC_THB it reads
+     `"1"` with `quantity_scale: 0`, which contradicts `base_quantity_scale: 8`
+     and routine fractional-BTC trading. Enforcing it would floor a normal sell
+     to zero and make exits impossible. Confirm its meaning before using it.
+   - In LIVE, missing `min_quote_size`, `base_quantity_scale` or freeze flags
+     block new entries (no guessing).
 3. That your API key has **withdrawal permission disabled**.
 4. That the reported fee rate matches your account's actual tier — the default
    `0.0025` is the standard published rate, not necessarily yours.

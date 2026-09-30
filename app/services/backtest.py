@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -24,13 +25,18 @@ from typing import Any
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from app.core.enums import ExitReason, OrderSide, SignalDecision, Timeframe
+from app.core.enums import ExitReason, ExitStage, OrderSide, PolicyMode, SignalDecision, Timeframe
 from app.core.logging import get_logger
 from app.schemas.trading_settings import TradingSettings
 from app.services import candle_store
 from app.services.fees import ZERO, FeeModel, compute_trade_pnl, q_down, q_money
 from app.services.position_manager import position_manager
 from app.services.position_sizing import size_position
+from app.services.risk_policy.drawdown import assess as assess_drawdown
+from app.services.risk_policy.entry import EntryInputs, plan_entry
+from app.services.risk_policy.exits import ExitInputs
+from app.services.risk_policy.exits import evaluate as evaluate_exit
+from app.services.risk_policy.policy import PolicyProfile
 from app.services.strategy import registry as strategy_registry
 from app.services.strategy.base import MarketContext, MarketRegime
 
@@ -64,6 +70,10 @@ class SimPosition:
     last_price_at: datetime | None = None
     closed: bool = False
     entry_score: int = 0
+    # Adaptive policy (None => LEGACY exits via PositionManager)
+    profile: PolicyProfile | None = None
+    initial_stop_price: Decimal | None = None
+    exit_stage: ExitStage = ExitStage.INITIAL_RISK
 
     @property
     def is_open(self) -> bool:
@@ -79,6 +89,9 @@ class BacktestConfig:
     initial_capital: Decimal = Decimal("50000")
     strategy_name: str = "multi_timeframe_momentum"
     max_bars: int = 5000
+    # LEGACY reproduces the pre-existing backtest exactly. AUTO/MANUAL run the
+    # same adaptive entry planner and exit state machine the live engine uses.
+    policy: PolicyMode = PolicyMode.LEGACY
 
 
 @dataclass(slots=True)
@@ -143,6 +156,16 @@ class Backtester:
 
         timeline = timeline[-config.max_bars :]
         regime = MarketRegime(label="NEUTRAL", detail="Regime is held neutral during backtests.")
+        adaptive = config.policy is not PolicyMode.LEGACY
+        rejections: dict[str, int] = {}
+        exit_series: dict[str, dict[str, tuple[list[Any], list[Any]]]] = {}
+        if adaptive:
+            warnings.append(
+                "Adaptive backtest: the BTC regime is held NEUTRAL (BTC gates and multipliers do not "
+                "vary) and drawdown tiers are not simulated for either policy, so the comparison "
+                "isolates sizing, stops and exits."
+            )
+            exit_series = {s: self._exit_series(frames[s]) for s in config.symbols}
 
         for bar_time in timeline:
             for symbol in config.symbols:
@@ -163,7 +186,12 @@ class Backtester:
                 # ---- manage an existing position first --------------------
                 position = positions.get(symbol)
                 if position is not None and position.is_open:
-                    exit_intent = self._check_exit(position, high, low, close, bar_time)
+                    if position.profile is not None:
+                        exit_intent = self._check_adaptive_exit(
+                            position, high, low, close, bar_time, exit_series.get(symbol, {})
+                        )
+                    else:
+                        exit_intent = self._check_exit(position, high, low, close, bar_time)
                     if exit_intent is not None:
                         reason, exit_price, fraction = exit_intent
                         cash, trade = self._close(
@@ -190,6 +218,19 @@ class Backtester:
                 signal = strategy.evaluate(context)
                 if signal.decision is not SignalDecision.BUY_CANDIDATE:
                     continue
+
+                if adaptive:
+                    opened = self._adaptive_entry(
+                        config.policy, symbol, context, close, cash, day, daily_net, rejections,
+                        bar_time, next_position_id, signal.score,
+                    )
+                    if opened is not None:
+                        position, amount = opened
+                        cash -= amount
+                        positions[symbol] = position
+                        next_position_id += 1
+                    continue
+
                 if signal.suggested_stop is None or signal.suggested_take_profit is None:
                     continue
 
@@ -263,6 +304,14 @@ class Backtester:
         metrics["symbols"] = config.symbols
         metrics["strategy"] = config.strategy_name
         metrics["bars_evaluated"] = len(timeline)
+        metrics["policy"] = config.policy.value
+        if adaptive:
+            metrics["adaptive_rejections"] = rejections
+            r_values = [Decimal(t["r_multiple"]) for t in trades if t.get("r_multiple")]
+            metrics["average_r"] = (
+                str((sum(r_values, ZERO) / Decimal(len(r_values))).quantize(Decimal("0.0001")))
+                if r_values else None
+            )
         return BacktestOutput(
             metrics=metrics, trades=trades, equity_curve=equity_curve, warnings=warnings
         )
@@ -348,6 +397,131 @@ class Backtester:
             return intent.reason, close, intent.fraction
         return None
 
+    @staticmethod
+    def _exit_series(per_tf: dict[Timeframe, pd.DataFrame]) -> dict[str, tuple[list[Any], list[Any]]]:
+        """Causal per-bar 15m ATR and 1h trend as (sorted times, values), looked up
+        by bar time with a binary search. No look-ahead: both indicators only use
+        past bars."""
+        from app.indicators import core
+
+        out: dict[str, tuple[list[Any], list[Any]]] = {"atr": ([], []), "trend": ([], [])}
+        m15 = per_tf.get(Timeframe.M15)
+        if m15 is not None and not m15.empty:
+            atr = core.atr(m15["high"], m15["low"], m15["close"], 14)
+            out["atr"] = (list(m15["open_time"]), list(atr))
+        h1 = per_tf.get(Timeframe.H1)
+        if h1 is not None and not h1.empty:
+            ema20, ema50 = core.ema(h1["close"], 20), core.ema(h1["close"], 50)
+            trend = [bool(a > b) if a == a and b == b else None for a, b in zip(ema20, ema50, strict=True)]
+            out["trend"] = (list(h1["open_time"]), trend)
+        return out
+
+    @staticmethod
+    def _latest(series: tuple[list[Any], list[Any]], bar_time: pd.Timestamp) -> Any:
+        times, values = series
+        index = bisect_right(times, bar_time) - 1
+        return values[index] if index >= 0 else None
+
+    def _adaptive_entry(
+        self,
+        policy: PolicyMode,
+        symbol: str,
+        context: MarketContext,
+        close: Decimal,
+        cash: Decimal,
+        day: str,
+        daily_net: dict[str, Decimal],
+        rejections: dict[str, int],
+        bar_time: pd.Timestamp,
+        position_id: int,
+        score: int,
+    ) -> tuple[SimPosition, Decimal] | None:
+        """The live adaptive entry planner, run on a historical bar."""
+        settings = self._settings
+        m15 = context.snapshot(Timeframe.M15)
+        h1 = context.snapshot(Timeframe.H1)
+        m5 = context.snapshot(Timeframe.M5)
+        if m15 is None or h1 is None or m5 is None:
+            return None
+        plan = plan_entry(
+            policy,
+            EntryInputs(
+                symbol=symbol, reference=close, data_fresh=True, spread_pct=context.spread_pct,
+                change_24h_pct=None, atr=m15.atr14, atr_ratio_100=m15.atr_ratio_100,
+                wick_ratio_20=m15.wick_ratio_20, atr_age_seconds=0, support_15m=m15.support,
+                resistance_1h=h1.resistance, momentum_pct_3_5m=m5.momentum_pct_3, atr_pct_5m=m5.atr_pct,
+                btc_regime="NEUTRAL", btc_momentum_pct=0.0,
+                drawdown=assess_drawdown(ZERO, settings.drawdown_protection),
+                basis_value=settings.allocated_capital_thb,
+                remaining_daily_loss_budget=settings.daily_max_loss_thb + min(ZERO, daily_net.get(day, ZERO)),
+                caps={"max_position": settings.max_position_thb,
+                      "cash_after_fee": cash / (Decimal("1") + settings.trading_fee_rate)},
+                exchange_min_order_thb=settings.exchange_min_order_thb_fallback,
+            ),
+            settings,
+        )
+        if not plan.ok:
+            code = plan.reject_code.value if plan.reject_code else "UNKNOWN"
+            rejections[code] = rejections.get(code, 0) + 1
+            return None
+        amount = plan.sizing.notional
+        fill_price = self._fee_model.expected_fill_price(close, OrderSide.BUY)
+        fee = self._fee_model.entry_fee(amount)
+        qty = q_down((amount - fee) / fill_price)
+        if qty <= 0:
+            return None
+        return SimPosition(
+            id=position_id, symbol=symbol, base_qty=qty, initial_base_qty=qty,
+            avg_entry_price=fill_price, cost_basis=amount - fee, entry_fees=fee,
+            stop_price=plan.stop, take_profit_price=None, opened_at=bar_time.to_pydatetime(),
+            trailing_high_price=fill_price, last_price=fill_price, entry_score=score,
+            profile=plan.profile, initial_stop_price=plan.stop,
+        ), amount
+
+    def _check_adaptive_exit(
+        self,
+        position: SimPosition,
+        high: Decimal,
+        low: Decimal,
+        close: Decimal,
+        bar_time: pd.Timestamp,
+        series: dict[str, tuple[list[Any], list[Any]]],
+    ) -> tuple[ExitReason, Decimal, Decimal | None] | None:
+        """Pessimistic intrabar order, as for legacy: the stop is tested against
+        the bar's LOW first; then the state machine runs on the close."""
+        if position.stop_price is not None and low <= position.stop_price:
+            reason = (
+                ExitReason.STOP_LOSS if position.exit_stage is ExitStage.INITIAL_RISK
+                else ExitReason.TRAILING_STOP
+            )
+            return reason, position.stop_price, None
+
+        atr_value = self._latest(series.get("atr", ([], [])), bar_time)
+        atr = Decimal(str(atr_value)) if atr_value is not None and atr_value == atr_value else None
+        decision = evaluate_exit(
+            ExitInputs(
+                entry=position.avg_entry_price,
+                initial_stop=position.initial_stop_price or position.stop_price or ZERO,
+                current_stop=position.stop_price,
+                highest_price=max(position.trailing_high_price or high, high),
+                stage=position.exit_stage,
+                partial_done=position.partial_tp_taken,
+                price=close,
+                atr=atr,
+                trend_ok=self._latest(series.get("trend", ([], [])), bar_time),
+                round_trip_cost_rate=self._fee_model.round_trip_cost_rate,
+            ),
+            position.profile,  # type: ignore[arg-type]
+        )
+        position.stop_price = decision.stop
+        position.trailing_high_price = decision.highest_price
+        position.exit_stage = decision.stage
+        position.trailing_active = decision.stage is ExitStage.TRAILING
+        position.last_price = close
+        if decision.action is None or decision.reason is None:
+            return None
+        return decision.reason, close, decision.fraction if decision.action == "PARTIAL" else None
+
     def _close(
         self,
         position: SimPosition,
@@ -397,6 +571,10 @@ class Backtester:
             "hold_seconds": int((closed - opened).total_seconds()),
             "exit_reason": reason.value,
         }
+        if position.initial_stop_price is not None and position.initial_stop_price < position.avg_entry_price:
+            one_r = (position.avg_entry_price - position.initial_stop_price) * qty
+            if one_r > 0:
+                trade["r_multiple"] = str((pnl.net_pnl / one_r).quantize(Decimal("0.0001")))
         return cash, trade
 
     # -- metrics -------------------------------------------------------------

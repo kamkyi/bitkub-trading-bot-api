@@ -44,6 +44,8 @@ class ExecutionResult:
     raw: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     requires_reconciliation: bool = False
+    # Safe category (OrderErrorCode value) for the user interface.
+    error_code: str | None = None
 
     @property
     def is_partial(self) -> bool:
