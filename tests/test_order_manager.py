@@ -45,6 +45,7 @@ class RefusingExecutor(OrderExecutionService):
     """Stands in for a live executor whose guard says no."""
 
     mode = TradingMode.LIVE
+    balance: Decimal | None = None  # unknown unless a test sets it
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
         raise LiveTradingNotAllowedError("Live trading is not permitted: test refusal.")
@@ -56,7 +57,7 @@ class RefusingExecutor(OrderExecutionService):
         return ExecutionResult(status=OrderStatus.FAILED)
 
     async def available_quote_balance(self, quote_asset: str = "THB"):  # noqa: ANN201
-        return None
+        return self.balance
 
 
 def make_proposal(symbol: str = "ETH_THB", signal_id: int | None = 1) -> TradeProposal:
@@ -106,12 +107,36 @@ def signals(db, session_factory):
     return rows
 
 
+def _ready_to_trade(db) -> None:
+    """A running, reconciled bot — the state in which an order may be sent.
+
+    Since the pre-trade check, orders are refused while the bot is paused or
+    unreconciled (see test_pre_trade_check.py for those refusals).
+    """
+    from app.core.enums import BotState
+    from app.services import bot_state
+
+    state = bot_state.get_state(db)
+    state.state = BotState.RUNNING.value
+    state.reconciliation_required = False
+
+
+def _quotes():
+    from tests.engine_fakes import FakeMarketData
+
+    market = FakeMarketData()
+    market.set_price("ETH_THB", "100")
+    market.set_price("BTC_THB", "100")
+    return market
+
+
 @pytest.fixture
 def manager(db, session_factory, fake_cache, signals):
     PaperOrderExecutionService.ensure_wallet(db, Decimal("50000"))
+    _ready_to_trade(db)
     db.commit()
     executor = PaperOrderExecutionService(StubMarketData(), FeeModel(Decimal("0.0025"), Decimal("0")))
-    return OrderManager(executor, TradingMode.PAPER)
+    return OrderManager(executor, TradingMode.PAPER, quote_source=_quotes())
 
 
 async def test_open_position_creates_order_and_position(manager, db, settings):
@@ -138,6 +163,12 @@ async def test_unapproved_decision_is_refused(manager, settings):
     rejected = RiskDecision(approved=False, approved_quote_amount=Decimal("0"))
     with pytest.raises(TradingError, match="without an approved risk decision"):
         await manager.open_position(make_proposal(), rejected, settings)
+
+
+async def test_non_thb_order_is_refused_before_order_creation(manager, db, settings):
+    with pytest.raises(TradingError, match="quoted in USDT"):
+        await manager.open_position(make_proposal(symbol="XRP_USDT"), approved(), settings)
+    assert db.query(Order).count() == 0
 
 
 async def test_duplicate_signal_cannot_place_a_second_order(manager, settings):
@@ -183,7 +214,17 @@ async def test_live_guard_refusal_marks_order_failed_and_propagates(
     db, session_factory, fake_cache, signals, settings
 ):
     """A refused live order must surface, never silently become a paper order."""
-    manager = OrderManager(RefusingExecutor(), TradingMode.LIVE)
+    from app.db.models import Market
+    from tests.test_exchange_precision import BTC_RAW
+
+    # Let the pre-trade check pass so the live guard (the last line) is reached.
+    _ready_to_trade(db)
+    db.add(Market(symbol="ETH_THB", base_asset="ETH", quote_asset="THB", status="active",
+                  raw=BTC_RAW | {"symbol": "ETH_THB"}))
+    db.commit()
+    executor = RefusingExecutor()
+    executor.balance = Decimal("50000")
+    manager = OrderManager(executor, TradingMode.LIVE, quote_source=_quotes())
     with pytest.raises(LiveTradingNotAllowedError):
         await manager.open_position(make_proposal(signal_id=5), approved(), settings)
 

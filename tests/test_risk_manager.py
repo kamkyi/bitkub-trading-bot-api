@@ -332,6 +332,17 @@ def test_portfolio_exposure_cap_reduces_size(settings):
     assert any("exposure cap" in r for r in decision.reductions)
 
 
+def test_portfolio_exposure_rejects_when_headroom_below_minimum(settings):
+    decision = risk_manager.evaluate_entry(
+        make_proposal(proposed_quote_amount=Decimal("9000")),
+        make_portfolio(gross_exposure=Decimal("29700"), deployed_capital=Decimal("29700")),
+        make_quality(), settings,
+    )
+    assert decision.approved is False
+    assert decision.primary_reason_code == "EXPOSURE_CAP"
+    assert "300.00 THB of headroom" in decision.rejections[0]
+
+
 def test_risk_budget_reduces_size(settings):
     """A 1% stop with a 500 THB risk budget caps the position at 50,000 THB —
     so a smaller cap must come from max_position instead."""

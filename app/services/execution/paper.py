@@ -30,7 +30,7 @@ from app.db.session import run_db
 from app.exchanges.base import ExchangeFill, OrderBook
 from app.exchanges.bitkub import symbols as sym
 from app.services.execution.base import ExecutionRequest, ExecutionResult, OrderExecutionService
-from app.services.fees import ZERO, FeeModel, q_down, q_money
+from app.services.fees import ZERO, FeeModel, max_buy_debit, q_down, q_money
 
 logger = get_logger(__name__)
 
@@ -200,8 +200,7 @@ class PaperOrderExecutionService(OrderExecutionService):
             return ExecutionResult(status=OrderStatus.REJECTED, error="Buy budget must be positive.")
 
         # The fee is taken from the quote side first, so only the remainder buys.
-        fee = self._fee_model.entry_fee(budget)
-        spendable = budget - fee
+        fee, spendable = self._fee_model.split_buy_budget(budget)
         base_filled, quote_spent, legs = self._walk_buy(book, spendable)
         base_filled = q_down(base_filled)
 
@@ -216,6 +215,13 @@ class PaperOrderExecutionService(OrderExecutionService):
         actual_fee = q_money(fee * fill_ratio)
         total_debit = q_money(quote_spent + actual_fee)
         avg_price = quote_spent / base_filled
+        max_debit = max_buy_debit(budget, self._fee_model.fee_rate, TradingMode.PAPER)
+        if total_debit > max_debit:
+            # Only reachable with a budget finer than satang; never overdraw the commitment.
+            return ExecutionResult(
+                status=OrderStatus.REJECTED,
+                error=f"Simulated debit {total_debit} {quote_asset} exceeds the {max_debit} commitment.",
+            )
 
         def _settle(session: Session) -> tuple[bool, Decimal]:
             quote_row = self._get_balance_row(session, quote_asset)

@@ -166,8 +166,18 @@ def test_closed_position_produces_no_exit(settings):
 
 
 def test_position_summary_reports_unrealised_pnl():
-    position = make_position(base_qty=Decimal("2"), avg_entry_price=Decimal("100"))
+    position = make_position(
+        base_qty=Decimal("2"), initial_base_qty=Decimal("4"),
+        avg_entry_price=Decimal("100"), cost_basis=Decimal("200"),
+        last_price=Decimal("90"),
+    )
     summary = position_summary(position, Decimal("110"))
     assert summary["unrealized_pnl"] == "20.00"
     assert summary["unrealized_pct"] == "10.00"
     assert summary["symbol"] == "ETH_THB"
+    assert summary["initial_cost_basis"] == "400.00"
+    assert summary["remaining_cost_basis"] == "200"
+    assert summary["market_value"] == "220.00"
+    assert summary["gross_exposure"] == "220.00"  # uses the supplied reference, not stale 90
+    assert summary["remaining_fraction_pct"] == "50.00"
+    assert summary["price_source"] == "REFERENCE"

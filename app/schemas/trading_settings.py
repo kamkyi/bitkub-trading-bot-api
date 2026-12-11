@@ -17,7 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.core.enums import PositionSizingMode, StopLossMode
+from app.core.enums import PolicyMode, PositionSizingMode, RiskBasis, StopLossMode
 
 MAX_REASONABLE_CAPITAL = Decimal("1000000000")
 
@@ -70,6 +70,10 @@ class TrailingStopConfig(BaseModel):
     # Move the stop to entry once this unrealised gain (%) is reached.
     breakeven_enabled: bool = True
     breakeven_trigger_pct: Decimal = Field(default=Decimal("0.8"), ge=Decimal("0.05"), le=Decimal("100"))
+    # Extra NET profit protected above estimated round-trip fees. Used by the
+    # recommended LEGACY fallback; adaptive AUTO freezes the equivalent rule
+    # into each position's policy profile.
+    profit_floor_pct: Decimal = Field(default=Decimal("0"), ge=Decimal("0"), le=Decimal("100"))
 
 
 class TakeProfitConfig(BaseModel):
@@ -99,6 +103,104 @@ class SignalWeightedTier(BaseModel):
 
     min_score: int = Field(ge=0, le=100)
     fraction_of_max_position: Decimal = Field(ge=Decimal("0.05"), le=Decimal("1"))
+
+
+class DrawdownTier(BaseModel):
+    """From ``min_drawdown_pct`` below the high-water mark, scale risk by the multiplier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_drawdown_pct: Decimal = Field(ge=Decimal("0"), le=Decimal("100"))
+    risk_multiplier: Decimal = Field(gt=Decimal("0"), le=Decimal("1"))
+
+
+def _default_drawdown_tiers() -> list[DrawdownTier]:
+    return [
+        DrawdownTier(min_drawdown_pct=Decimal("0"), risk_multiplier=Decimal("1.0")),
+        DrawdownTier(min_drawdown_pct=Decimal("3"), risk_multiplier=Decimal("0.7")),
+        DrawdownTier(min_drawdown_pct=Decimal("5"), risk_multiplier=Decimal("0.4")),
+    ]
+
+
+class DrawdownProtection(BaseModel):
+    """High-water-mark drawdown control. Risk may only stay flat or fall as
+    drawdown deepens — never rise. This is the anti-martingale rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Switches the tier multipliers only. The max-drawdown pause below is a
+    # hard control and is enforced whether or not tiers are enabled.
+    enabled: bool = True
+    tiers: list[DrawdownTier] = Field(default_factory=_default_drawdown_tiers, min_length=1, max_length=10)
+    # At or beyond this drawdown no new entries are opened.
+    max_drawdown_pct: Decimal = Field(default=Decimal("8"), ge=Decimal("0.5"), le=Decimal("50"))
+    # Keep entries paused after a max-drawdown breach until an operator clears it.
+    latch_pause: bool = True
+
+    @model_validator(mode="after")
+    def _monotonic(self) -> DrawdownProtection:
+        tiers = self.tiers
+        if tiers[0].min_drawdown_pct != 0:
+            raise ValueError("the first drawdown tier must start at 0%")
+        for previous, current in zip(tiers, tiers[1:], strict=False):
+            if current.min_drawdown_pct <= previous.min_drawdown_pct:
+                raise ValueError("drawdown tier thresholds must be strictly ascending")
+            if current.risk_multiplier > previous.risk_multiplier:
+                raise ValueError("drawdown tier multipliers must not increase as drawdown deepens")
+        if tiers[-1].min_drawdown_pct >= self.max_drawdown_pct:
+            raise ValueError("every drawdown tier must start below max_drawdown_pct")
+        return self
+
+
+class ManualPolicy(BaseModel):
+    """Operator-tuned adaptive parameters (MANUAL mode). Bounded; cannot switch
+    off any hard safety control."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    atr_stop_multiplier: Decimal = Field(default=Decimal("1.8"), ge=Decimal("1.0"), le=Decimal("4.0"))
+    atr_trail_multiplier: Decimal = Field(default=Decimal("2.5"), ge=Decimal("1.0"), le=Decimal("5.0"))
+    # Gain (in R) at which the stop is lifted to break-even + fees.
+    profit_lock_trigger_r: Decimal = Field(default=Decimal("1.0"), ge=Decimal("0.5"), le=Decimal("3"))
+    # Additional profit (in R) locked above break-even at that point.
+    profit_lock_r: Decimal = Field(default=Decimal("0"), ge=Decimal("0"), le=Decimal("1"))
+    partial_enabled: bool = True
+    partial_trigger_r: Decimal = Field(default=Decimal("1.5"), ge=Decimal("1"), le=Decimal("5"))
+    partial_fraction: Decimal = Field(default=Decimal("0.33"), ge=Decimal("0.05"), le=Decimal("0.5"))
+    trail_trigger_r: Decimal = Field(default=Decimal("2.0"), ge=Decimal("1"), le=Decimal("6"))
+    max_trail_distance_pct: Decimal = Field(default=Decimal("8"), ge=Decimal("0.5"), le=Decimal("20"))
+    min_reward_risk: Decimal = Field(default=Decimal("1.5"), ge=Decimal("1.0"), le=Decimal("10"))
+    trend_exit_enabled: bool = True
+
+    @model_validator(mode="after")
+    def _ordering(self) -> ManualPolicy:
+        if self.profit_lock_r >= self.profit_lock_trigger_r:
+            raise ValueError("profit_lock_r must be below profit_lock_trigger_r")
+        if self.trail_trigger_r < self.profit_lock_trigger_r:
+            raise ValueError("trail_trigger_r must not be below profit_lock_trigger_r")
+        if self.partial_enabled and self.partial_trigger_r < self.profit_lock_trigger_r:
+            raise ValueError("partial_trigger_r must not be below profit_lock_trigger_r")
+        return self
+
+
+class EntryGates(BaseModel):
+    """Hard vetoes and freshness bounds applied to every entry, in every policy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # BTC 1h momentum over 10 bars at or below this is a crash: no new longs.
+    btc_crash_momentum_pct: Decimal = Field(default=Decimal("-3.0"), ge=Decimal("-20"), le=Decimal("-0.5"))
+    # Adaptive sizing multipliers for the BTC backdrop (never above 1).
+    bearish_size_multiplier: Decimal = Field(default=Decimal("0.5"), gt=Decimal("0"), le=Decimal("1"))
+    unknown_regime_size_multiplier: Decimal = Field(default=Decimal("0.7"), gt=Decimal("0"), le=Decimal("1"))
+    pump_filter_enabled: bool = True
+    # A move larger than this many ATRs over the last three 5m bars is a pump.
+    pump_max_atr_move_5m: Decimal = Field(default=Decimal("3.0"), ge=Decimal("1"), le=Decimal("20"))
+    max_change_24h_pct: Decimal = Field(default=Decimal("25"), ge=Decimal("5"), le=Decimal("500"))
+    # Pre-trade re-validation bounds, checked immediately before sending.
+    max_price_drift_pct: Decimal = Field(default=Decimal("0.5"), ge=Decimal("0.05"), le=Decimal("5"))
+    max_decision_age_seconds: int = Field(default=30, ge=5, le=300)
+    max_quote_age_seconds: int = Field(default=15, ge=2, le=120)
 
 
 class TradingSettings(BaseModel):
@@ -171,6 +273,36 @@ class TradingSettings(BaseModel):
     trading_enabled: bool = False
     scan_interval_seconds: int = Field(default=60, ge=10, le=3600)
     trading_hours: TradingHours = Field(default_factory=TradingHours)
+
+    # -- adaptive risk & exit policy -----------------------------------------
+    # Which capital figure max_risk_per_trade_pct is applied to. The default
+    # is exactly the pre-existing behaviour.
+    risk_basis: RiskBasis = RiskBasis.ALLOCATED_CAPITAL
+    # Paper-first rollout. LIVE stays LEGACY unless the environment switch
+    # ADAPTIVE_POLICY_LIVE_ALLOWED is also true (enforced outside this model).
+    paper_policy: PolicyMode = PolicyMode.AUTO
+    live_policy: PolicyMode = PolicyMode.LEGACY
+    drawdown_protection: DrawdownProtection = Field(default_factory=DrawdownProtection)
+    manual_policy: ManualPolicy = Field(default_factory=ManualPolicy)
+    entry_gates: EntryGates = Field(default_factory=EntryGates)
+    # Stops fill worse than normal orders; expected max loss assumes
+    # slippage x this multiplier at the stop.
+    stop_slippage_multiplier: Decimal = Field(default=Decimal("2.0"), ge=Decimal("1"), le=Decimal("10"))
+    # LEGACY sizing risks entry-to-stop distance only (pre-existing behaviour).
+    # When true, legacy trades are also sized on the fee/slippage-inclusive
+    # expected loss. AUTO/MANUAL always are. Off by default: turning it on
+    # makes legacy positions smaller whenever the risk budget is the limit.
+    legacy_fee_inclusive_risk: bool = False
+    # LEGACY entries: hard vetoes (BTC crash, unreadable BTC regime, pump) are
+    # evaluated and recorded as advisory warnings only, unless this is true.
+    # AUTO/MANUAL always enforce them.
+    legacy_enforce_entry_gates: bool = False
+    # Used only when the exchange does not report a minimum order value. It can
+    # only make an order larger-or-rejected, never permit a smaller one.
+    exchange_min_order_thb_fallback: Decimal = Field(default=Decimal("10"), ge=Decimal("1"), le=Decimal("100000"))
+    # How often open positions are checked against their stops, independent of
+    # the (slower) strategy scan.
+    position_check_interval_seconds: int = Field(default=10, ge=5, le=120)
 
     # -- validation ----------------------------------------------------------
 

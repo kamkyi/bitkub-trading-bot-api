@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
+from decimal import Decimal
 from urllib.parse import urlencode
 
 
@@ -41,11 +42,36 @@ class SignedRequest:
         }
 
 
+def _decimal_literal(value: Decimal) -> str:
+    """Exact JSON number text for a Decimal — never via binary float."""
+    if not value.is_finite():
+        raise ValueError("non-finite amounts cannot be sent to the exchange")
+    text = format(value.normalize(), "f")
+    return "0" if text in {"-0", ""} else text
+
+
+def _encode_value(value: object) -> str:
+    if isinstance(value, Decimal):
+        return _decimal_literal(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            f"{json.dumps(str(k))}:{_encode_value(v)}" for k, v in value.items()
+        ) + "}"
+    if isinstance(value, list | tuple):
+        return "[" + ",".join(_encode_value(v) for v in value) + "]"
+    return json.dumps(value, separators=(",", ":"))
+
+
 def encode_body(payload: dict[str, object] | None) -> str | None:
-    """Compact JSON with no spaces — matches the documented signing examples."""
+    """Compact JSON with no spaces — matches the documented signing examples.
+
+    Money and quantities are passed as ``Decimal`` and written as exact
+    decimal numbers, so an order amount is never altered by a float round-trip.
+    Key order is preserved; the body is signed exactly as transmitted.
+    """
     if payload is None:
         return None
-    return json.dumps(payload, separators=(",", ":"), sort_keys=False)
+    return _encode_value(payload)
 
 
 def encode_query(params: dict[str, object] | None) -> str:

@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 
-from app.core.enums import OrderSide
+from app.core.enums import OrderSide, TradingMode
 
 THB = Decimal("0.01")
 ZERO = Decimal("0")
@@ -100,6 +100,45 @@ class FeeModel:
             raise ValueError("fill_price must be positive")
         net_spend = quote_amount - self.entry_fee(quote_amount)
         return q_down(net_spend / fill_price)
+
+    def split_buy_budget(self, quote_amount: Decimal) -> tuple[Decimal, Decimal]:
+        """Return ``(entry_fee, spendable)`` for a fee-inside buy budget.
+
+        ``entry_fee + spendable == quote_amount`` exactly, so a buy sized this
+        way can never debit more than ``quote_amount``.
+        """
+        fee = self.entry_fee(quote_amount)
+        return fee, quote_amount - fee
+
+
+# -- buy commitment -----------------------------------------------------------
+#
+# The single authority for "how much quote cash can a buy of ``quote_amount``
+# take from the wallet". PAPER execution, the pre-trade wallet check and entry
+# sizing all use it, so they cannot disagree.
+#
+# PAPER takes the fee from inside the budget (see ``split_buy_budget``): a
+# 5,000 THB commitment debits at most 5,000 THB. LIVE keeps the conservative
+# fee-on-top assumption until it is verified against real Bitkub fills.
+
+
+def buy_fee_inside_budget(mode: TradingMode) -> bool:
+    return mode is TradingMode.PAPER
+
+
+def max_buy_debit(quote_amount: Decimal, fee_rate: Decimal, mode: TradingMode) -> Decimal:
+    """The most quote cash a buy of ``quote_amount`` may debit in ``mode``."""
+    if buy_fee_inside_budget(mode):
+        return quote_amount
+    return quote_amount * (Decimal("1") + fee_rate)
+
+
+def max_buy_commitment(wallet_available: Decimal, fee_rate: Decimal, mode: TradingMode) -> Decimal:
+    """The largest buy commitment ``wallet_available`` can cover in ``mode``
+    (the inverse of :func:`max_buy_debit`)."""
+    if buy_fee_inside_budget(mode):
+        return wallet_available
+    return wallet_available / (Decimal("1") + fee_rate)
 
 
 @dataclass(frozen=True, slots=True)

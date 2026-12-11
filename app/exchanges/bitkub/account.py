@@ -1,8 +1,8 @@
 """Bitkub private account data (read-only).
 
 Uses ``GET /api/v4/wallet/balances``. The v3 equivalents
-(``/api/v3/market/wallet`` and ``/api/v3/market/balances``) were deprecated on
-09 June 2026 in favour of the v4 wallet endpoints, per the official docs.
+(``/api/v3/market/wallet`` and ``/api/v3/market/balances``) were removed on
+26 May 2026 in favour of the v4 wallet endpoints, per the official docs.
 
 This client never places, cancels or modifies an order, and there is no
 withdrawal method anywhere in this codebase.

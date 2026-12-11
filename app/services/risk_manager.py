@@ -20,11 +20,15 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from app.core.enums import AuditEvent, OrderSide, Severity, TradingMode
+from app.core.enums import AuditEvent, OrderSide, PolicyMode, RiskReasonCode, Severity, TradingMode
 from app.core.logging import get_logger
 from app.schemas.trading_settings import TradingSettings
 from app.services.fees import ZERO, FeeModel, q_money
 from app.services.pnl import DailyRiskState
+from app.services.risk_policy.drawdown import DrawdownAssessment
+from app.services.risk_policy.gates import GateResult
+from app.services.risk_policy.precision import floor_thb
+from app.services.risk_policy.sizing import loss_model
 from app.services.strategy.base import StrategySignal
 
 logger = get_logger(__name__)
@@ -47,6 +51,20 @@ class TradeProposal:
     intent: str = "ENTRY"
     max_position_override: Decimal | None = None
     min_score_override: int | None = None
+    # Set once the risk decision is persisted, so the order can point back at it.
+    risk_decision_id: int | None = None
+    # Adaptive policy inputs. LEGACY leaves these unset and is evaluated
+    # exactly as before.
+    policy_mode: PolicyMode = PolicyMode.LEGACY
+    # Budget already reduced by drawdown/volatility/BTC multipliers.
+    risk_budget_thb: Decimal | None = None
+    # Fee/slippage/spread-inclusive loss per 1 THB of notional at the stop.
+    loss_fraction: Decimal | None = None
+    # When the proposal was evaluated; an approval expires (pre-trade check).
+    decided_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    settings_version: int | None = None
+    # Frozen exit/risk plan copied onto the position at entry.
+    risk_plan: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -68,6 +86,10 @@ class PortfolioSnapshot:
     symbol_allowed: bool = True
     trading_state_ok: bool = True
     emergency_stop: bool = False
+    # High-water-mark drawdown posture. ``None`` means "not supplied" and keeps
+    # the pre-existing behaviour exactly; when supplied it can only reduce risk
+    # or block entries.
+    drawdown: DrawdownAssessment | None = None
 
     @property
     def remaining_allocation(self) -> Decimal:
@@ -84,6 +106,11 @@ class MarketQuality:
     quote_volume_24h: Decimal | None
     orderbook_liquidity_thb: Decimal | None = None
     stale_reasons: list[str] = field(default_factory=list)
+    # Hard vetoes evaluated upstream (BTC crash, pump, resistance). A failed
+    # gate is a rejection; a passing gate authorises nothing on its own.
+    gates: list[GateResult] = field(default_factory=list)
+    # Evaluated but not enforced (LEGACY by default): recorded as warnings only.
+    advisory_gates: list[GateResult] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -98,6 +125,25 @@ class RiskDecision:
     reward_risk: Decimal | None = None
     risk_amount_thb: Decimal | None = None
     reductions: list[str] = field(default_factory=list)
+    # Structured twin of rejections/reductions/warnings:
+    # [{"code": RiskReasonCode, "kind": "rejection|reduction|warning", "message": str}]
+    reasons: list[dict[str, str]] = field(default_factory=list)
+    drawdown: DrawdownAssessment | None = None
+    risk_budget_thb: Decimal | None = None
+    # Fee/slippage/spread-inclusive loss if the stop is hit, recorded for every
+    # policy (enforced for adaptive policies, or legacy when opted in).
+    expected_max_loss_thb: Decimal | None = None
+    estimated_fees_thb: Decimal | None = None
+    estimated_slippage_thb: Decimal | None = None
+    fee_inclusive_enforced: bool = False
+
+    @property
+    def primary_reason_code(self) -> str | None:
+        for kind in ("rejection", "reduction"):
+            for reason in self.reasons:
+                if reason["kind"] == kind:
+                    return reason["code"]
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +152,14 @@ class RiskDecision:
             "rejections": self.rejections,
             "warnings": self.warnings,
             "reductions": self.reductions,
+            "reasons": self.reasons,
+            "primary_reason_code": self.primary_reason_code,
+            "drawdown": self.drawdown.to_dict() if self.drawdown is not None else None,
+            "risk_budget_thb": str(self.risk_budget_thb) if self.risk_budget_thb is not None else None,
+            "expected_max_loss_thb": (
+                str(self.expected_max_loss_thb) if self.expected_max_loss_thb is not None else None
+            ),
+            "fee_inclusive_enforced": self.fee_inclusive_enforced,
             "checks": self.checks,
             "stop_price": str(self.stop_price) if self.stop_price is not None else None,
             "take_profit_price": (
@@ -116,10 +170,42 @@ class RiskDecision:
         }
 
 
-def _rejected(reason: str, checks: dict[str, bool] | None = None) -> RiskDecision:
+def _rejected(
+    reason: str,
+    checks: dict[str, bool] | None = None,
+    code: RiskReasonCode = RiskReasonCode.RISK_EVALUATION_ERROR,
+) -> RiskDecision:
     return RiskDecision(
-        approved=False, approved_quote_amount=ZERO, rejections=[reason], checks=checks or {}
+        approved=False,
+        approved_quote_amount=ZERO,
+        rejections=[reason],
+        checks=checks or {},
+        reasons=[{"code": code.value, "kind": "rejection", "message": reason}],
     )
+
+
+# Reason code for each named check. Every check name used below must be here;
+# a missing entry raises inside evaluation, which fails closed (rejection).
+_CHECK_CODES: dict[str, RiskReasonCode] = {
+    "emergency_stop_clear": RiskReasonCode.EMERGENCY_STOP,
+    "trading_state_ok": RiskReasonCode.BOT_NOT_RUNNING,
+    "trading_enabled": RiskReasonCode.TRADING_DISABLED,
+    "symbol_allowed": RiskReasonCode.SYMBOL_NOT_ALLOWED,
+    "market_data_fresh": RiskReasonCode.STALE_DATA,
+    "wallet_balance_known": RiskReasonCode.BALANCE_UNKNOWN,
+    "signal_score": RiskReasonCode.SCORE_BELOW_MIN,
+    "reward_risk": RiskReasonCode.RR_BELOW_MIN,
+    "spread": RiskReasonCode.SPREAD_TOO_WIDE,
+    "volume_24h": RiskReasonCode.INSUFFICIENT_LIQUIDITY,
+    "daily_loss_limit": RiskReasonCode.DAILY_LOSS_LIMIT,
+    "daily_trade_count": RiskReasonCode.DAILY_TRADE_LIMIT,
+    "consecutive_losses": RiskReasonCode.CONSECUTIVE_LOSSES,
+    "loss_cooldown": RiskReasonCode.LOSS_COOLDOWN,
+    "position_slots": RiskReasonCode.MAX_POSITIONS,
+    "per_symbol_limit": RiskReasonCode.SYMBOL_POSITION_LIMIT,
+    "trading_hours": RiskReasonCode.OUTSIDE_TRADING_HOURS,
+    "drawdown_pause": RiskReasonCode.DRAWDOWN_PAUSE,
+}
 
 
 class RiskManager:
@@ -163,12 +249,25 @@ class RiskManager:
         warnings: list[str] = []
         reductions: list[str] = []
         checks: dict[str, bool] = {}
+        reasons: list[dict[str, str]] = []
         amount = proposal.proposed_quote_amount
+
+        def reject(code: RiskReasonCode, message: str) -> None:
+            rejections.append(message)
+            reasons.append({"code": code.value, "kind": "rejection", "message": message})
+
+        def reduce(code: RiskReasonCode, message: str) -> None:
+            reductions.append(message)
+            reasons.append({"code": code.value, "kind": "reduction", "message": message})
+
+        def warn(code: RiskReasonCode, message: str) -> None:
+            warnings.append(message)
+            reasons.append({"code": code.value, "kind": "warning", "message": message})
 
         def check(name: str, ok: bool, failure: str) -> None:
             checks[name] = ok
             if not ok:
-                rejections.append(failure)
+                reject(_CHECK_CODES[name], failure)
 
         # ---- 1. hard system state -----------------------------------------
         check("emergency_stop_clear", not portfolio.emergency_stop, "Emergency stop is ACTIVE.")
@@ -194,7 +293,8 @@ class RiskManager:
             and portfolio.wallet_quote_available is not None
             and amount > portfolio.wallet_quote_available
         ):
-            rejections.append(
+            reject(
+                RiskReasonCode.INSUFFICIENT_BALANCE,
                 f"Proposed {amount:,.2f} THB exceeds the {portfolio.wallet_quote_available:,.2f} THB "
                 "available in the wallet."
             )
@@ -217,7 +317,8 @@ class RiskManager:
         # ---- 5. stop-loss validity -----------------------------------------
         stop = proposal.stop_price
         if stop is None or stop <= 0 or stop >= proposal.reference_price:
-            rejections.append(
+            reject(
+                RiskReasonCode.STOP_INVALID,
                 "No valid stop-loss below the entry price could be determined. A position "
                 "without a defined exit is not permitted."
             )
@@ -228,7 +329,8 @@ class RiskManager:
             risk_per_unit = proposal.reference_price - stop
             stop_distance_pct = risk_per_unit / proposal.reference_price * Decimal("100")
             if stop_distance_pct > settings.stop_loss.max_stop_distance_pct:
-                rejections.append(
+                reject(
+                    RiskReasonCode.STOP_TOO_WIDE,
                     f"Stop distance of {stop_distance_pct:.2f}% exceeds the configured maximum of "
                     f"{settings.stop_loss.max_stop_distance_pct}%."
                 )
@@ -248,7 +350,10 @@ class RiskManager:
                 f"{settings.min_reward_risk}.",
             )
         elif checks.get("stop_valid"):
-            rejections.append("No take-profit level was supplied, so reward/risk cannot be verified.")
+            reject(
+                RiskReasonCode.NO_TARGET,
+                "No take-profit level was supplied, so reward/risk cannot be verified.",
+            )
             checks["reward_risk"] = False
 
         # ---- 7. fee viability ----------------------------------------------
@@ -263,7 +368,8 @@ class RiskManager:
             )
             breakeven = fee_model.breakeven_move_pct()
             if target_move_pct <= breakeven:
-                rejections.append(
+                reject(
+                    RiskReasonCode.TARGET_BELOW_COSTS,
                     f"The take-profit target is a {target_move_pct:.2f}% move, which does not clear "
                     f"the {breakeven:.2f}% round-trip cost of fees and slippage."
                 )
@@ -271,14 +377,18 @@ class RiskManager:
             else:
                 checks["target_clears_costs"] = True
                 if target_move_pct < breakeven * 2:
-                    warnings.append(
+                    warn(
+                        RiskReasonCode.TARGET_BELOW_COSTS,
                         f"The target move of {target_move_pct:.2f}% is less than twice the "
                         f"{breakeven:.2f}% round-trip cost; the edge is thin."
                     )
 
         # ---- 8. liquidity / spread -----------------------------------------
         if quality.spread_pct is None:
-            rejections.append("The bid/ask spread is unknown; liquidity cannot be verified.")
+            reject(
+                RiskReasonCode.SPREAD_UNKNOWN,
+                "The bid/ask spread is unknown; liquidity cannot be verified.",
+            )
             checks["spread"] = False
         else:
             ok = quality.spread_pct <= settings.max_spread_pct
@@ -303,7 +413,8 @@ class RiskManager:
                 quality.orderbook_liquidity_thb * settings.max_orderbook_participation_pct / Decimal("100")
             )
             if amount > max_participation:
-                reductions.append(
+                reduce(
+                    RiskReasonCode.REDUCED_ORDERBOOK,
                     f"Reduced from {amount:,.2f} to {max_participation:,.2f} THB to stay within "
                     f"{settings.max_orderbook_participation_pct}% of visible book liquidity."
                 )
@@ -351,7 +462,8 @@ class RiskManager:
             and daily.protected_floor is not None
             and daily.realized_net_pnl <= daily.protected_floor
         ):
-            rejections.append(
+            reject(
+                RiskReasonCode.PROFIT_PROTECTION,
                 f"Profit protection is holding a floor of {daily.protected_floor:,.2f} THB and "
                 f"today's realised P&L is {daily.realized_net_pnl:,.2f} THB; no new risk is taken."
             )
@@ -361,14 +473,33 @@ class RiskManager:
 
         if daily.milestone_reached:
             if settings.stop_trading_after_milestone:
-                rejections.append(
-                    "The daily milestone has been reached and 'stop trading after milestone' is enabled."
+                reject(
+                    RiskReasonCode.MILESTONE_POLICY,
+                    "The daily milestone has been reached and 'stop trading after milestone' is enabled.",
                 )
                 checks["milestone_policy"] = False
             else:
-                warnings.append(
+                warn(
+                    RiskReasonCode.MILESTONE_POLICY,
                     "The daily milestone has already been reached. This trade must stand on its own "
                     "merit; the milestone is not a reason to trade or to stop."
+                )
+
+        # ---- 9b. account drawdown (high-water mark) -------------------------
+        if portfolio.drawdown is not None:
+            check("drawdown_pause", not portfolio.drawdown.paused, portfolio.drawdown.reason)
+
+        # ---- 9c. hard vetoes (BTC crash, pump, resistance) ------------------
+        for gate in quality.gates:
+            name = f"gate_{(gate.code.value if gate.code else 'unknown').lower()}"
+            checks[name] = gate.ok
+            if not gate.ok:
+                reject(gate.code or RiskReasonCode.RISK_EVALUATION_ERROR, gate.message)
+        for gate in quality.advisory_gates:
+            if not gate.ok:
+                warn(
+                    gate.code or RiskReasonCode.RISK_EVALUATION_ERROR,
+                    f"Advisory (not enforced for this policy): would have been vetoed — {gate.message}",
                 )
 
         # ---- 10. exposure and concurrency ----------------------------------
@@ -389,14 +520,16 @@ class RiskManager:
         if portfolio.gross_exposure + amount > exposure_cap:
             headroom = max(ZERO, exposure_cap - portfolio.gross_exposure)
             if headroom < settings.min_position_thb:
-                rejections.append(
+                reject(
+                    RiskReasonCode.EXPOSURE_CAP,
                     f"Portfolio exposure of {portfolio.gross_exposure:,.2f} THB leaves only "
                     f"{headroom:,.2f} THB of headroom under the {exposure_cap:,.2f} THB cap, "
                     f"which is below the {settings.min_position_thb:,.2f} THB minimum position."
                 )
                 checks["portfolio_exposure"] = False
             else:
-                reductions.append(
+                reduce(
+                    RiskReasonCode.REDUCED_EXPOSURE,
                     f"Reduced from {amount:,.2f} to {headroom:,.2f} THB to respect the "
                     f"{exposure_cap:,.2f} THB portfolio exposure cap."
                 )
@@ -409,14 +542,16 @@ class RiskManager:
         remaining = portfolio.remaining_allocation
         if amount > remaining:
             if remaining < settings.min_position_thb:
-                rejections.append(
+                reject(
+                    RiskReasonCode.ALLOCATION_EXHAUSTED,
                     f"Only {remaining:,.2f} THB of the {portfolio.allocated_capital:,.2f} THB bot "
                     f"allocation remains, below the {settings.min_position_thb:,.2f} THB minimum."
                 )
                 checks["bot_allocation"] = False
             else:
-                reductions.append(
-                    f"Reduced from {amount:,.2f} to {remaining:,.2f} THB of remaining bot allocation."
+                reduce(
+                    RiskReasonCode.REDUCED_ALLOCATION,
+                    f"Reduced from {amount:,.2f} to {remaining:,.2f} THB of remaining bot allocation.",
                 )
                 amount = q_money(remaining)
                 checks["bot_allocation"] = True
@@ -424,25 +559,75 @@ class RiskManager:
             checks["bot_allocation"] = True
 
         # ---- 12. per-trade risk budget -------------------------------------
+        # Drawdown protection scales the budget down (never up). When no
+        # drawdown assessment is supplied the budget is exactly as before.
+        dd = portfolio.drawdown
+        dd_multiplier = Decimal("1")
+        if dd is not None and not dd.paused:
+            dd_multiplier = min(Decimal("1"), dd.multiplier)
+        if proposal.risk_budget_thb is not None:
+            # Adaptive sizing already applied every (<= 1) multiplier; it can
+            # never exceed the configured per-trade maximum.
+            risk_budget = min(proposal.risk_budget_thb, settings.max_risk_per_trade_thb)
+        else:
+            risk_budget = q_money(settings.max_risk_per_trade_thb * dd_multiplier)
+
+        # Fee/slippage/spread-inclusive loss per THB of notional at the stop.
+        loss_fraction: Decimal | None = proposal.loss_fraction
+        cost_model = None
+        if stop is not None and 0 < stop < proposal.reference_price and quality.spread_pct is not None:
+            cost_model = loss_model(
+                reference=proposal.reference_price,
+                stop=stop,
+                fee_rate=settings.trading_fee_rate,
+                slippage_rate=settings.estimated_slippage_rate,
+                stop_slippage_multiplier=settings.stop_slippage_multiplier,
+                spread_pct=quality.spread_pct,
+            )
+            if loss_fraction is None:
+                loss_fraction = cost_model.loss_fraction
+        enforce_costs = (
+            proposal.policy_mode is not PolicyMode.LEGACY or settings.legacy_fee_inclusive_risk
+        )
+        if enforce_costs and loss_fraction is None and checks.get("stop_valid"):
+            reject(
+                RiskReasonCode.RISK_EVALUATION_ERROR,
+                "The fee-inclusive expected loss could not be computed; refusing to size blind.",
+            )
+
         risk_amount: Decimal | None = None
         if risk_per_unit and risk_per_unit > 0 and proposal.reference_price > 0:
             stop_fraction = risk_per_unit / proposal.reference_price
+            if enforce_costs and loss_fraction is not None:
+                stop_fraction = loss_fraction
             risk_amount = q_money(amount * stop_fraction)
-            budget = settings.max_risk_per_trade_thb
+            budget = risk_budget
             if risk_amount > budget:
-                allowed_amount = q_money(budget / stop_fraction)
+                allowed_amount = (
+                    floor_thb(budget / stop_fraction) if enforce_costs else q_money(budget / stop_fraction)
+                )
                 if allowed_amount < settings.min_position_thb:
-                    rejections.append(
+                    reject(
+                        RiskReasonCode.RISK_BUDGET,
                         f"Respecting the {budget:,.2f} THB per-trade risk budget would require a "
                         f"{allowed_amount:,.2f} THB position, below the "
                         f"{settings.min_position_thb:,.2f} THB minimum."
                     )
                     checks["risk_per_trade"] = False
                 else:
-                    reductions.append(
-                        f"Reduced from {amount:,.2f} to {allowed_amount:,.2f} THB to keep risk "
-                        f"within the {budget:,.2f} THB per-trade budget."
-                    )
+                    if dd_multiplier < 1:
+                        reduce(
+                            RiskReasonCode.REDUCED_DRAWDOWN,
+                            f"Reduced from {amount:,.2f} to {allowed_amount:,.2f} THB to keep risk "
+                            f"within the {budget:,.2f} THB per-trade budget "
+                            f"(drawdown tier {dd.tier_index}: risk x{dd_multiplier}).",
+                        )
+                    else:
+                        reduce(
+                            RiskReasonCode.REDUCED_RISK_BUDGET,
+                            f"Reduced from {amount:,.2f} to {allowed_amount:,.2f} THB to keep risk "
+                            f"within the {budget:,.2f} THB per-trade budget.",
+                        )
                     amount = allowed_amount
                     risk_amount = q_money(amount * stop_fraction)
                     checks["risk_per_trade"] = True
@@ -452,7 +637,8 @@ class RiskManager:
         # The remaining daily loss budget also caps a single trade's risk.
         remaining_daily_budget = settings.daily_max_loss_thb + min(ZERO, daily.realized_net_pnl)
         if risk_amount is not None and risk_amount > remaining_daily_budget:
-            rejections.append(
+            reject(
+                RiskReasonCode.DAILY_RISK_BUDGET,
                 f"This trade risks {risk_amount:,.2f} THB but only {remaining_daily_budget:,.2f} THB "
                 "of the daily loss budget remains."
             )
@@ -462,7 +648,8 @@ class RiskManager:
 
         # ---- 13. size sanity -----------------------------------------------
         if amount < settings.min_position_thb:
-            rejections.append(
+            reject(
+                RiskReasonCode.BELOW_MIN_POSITION,
                 f"The final size of {amount:,.2f} THB is below the "
                 f"{settings.min_position_thb:,.2f} THB minimum position."
             )
@@ -472,7 +659,10 @@ class RiskManager:
 
         ceiling = proposal.max_position_override or settings.max_position_thb
         if amount > ceiling:
-            reductions.append(f"Reduced from {amount:,.2f} to {ceiling:,.2f} THB (maximum position size).")
+            reduce(
+                RiskReasonCode.REDUCED_MAX_POSITION,
+                f"Reduced from {amount:,.2f} to {ceiling:,.2f} THB (maximum position size).",
+            )
             amount = ceiling
 
         # ---- 14. trading hours ---------------------------------------------
@@ -482,9 +672,16 @@ class RiskManager:
             check("trading_hours", ok, why)
 
         approved = not rejections
+        final_amount = q_money(amount) if approved else ZERO
+        expected_loss = fees_est = slip_est = None
+        if cost_model is not None:
+            qty_est = amount / cost_model.entry_fill
+            expected_loss = q_money(qty_est * cost_model.loss_per_unit)
+            fees_est = q_money(qty_est * cost_model.fee_per_unit)
+            slip_est = q_money(qty_est * cost_model.slippage_per_unit)
         decision = RiskDecision(
             approved=approved,
-            approved_quote_amount=q_money(amount) if approved else ZERO,
+            approved_quote_amount=final_amount,
             rejections=rejections,
             warnings=warnings,
             reductions=reductions,
@@ -493,6 +690,13 @@ class RiskManager:
             take_profit_price=proposal.take_profit_price,
             reward_risk=reward_risk,
             risk_amount_thb=risk_amount,
+            reasons=reasons,
+            drawdown=portfolio.drawdown,
+            risk_budget_thb=risk_budget,
+            expected_max_loss_thb=expected_loss,
+            estimated_fees_thb=fees_est,
+            estimated_slippage_thb=slip_est,
+            fee_inclusive_enforced=enforce_costs,
         )
         logger.info(
             "risk.decision",

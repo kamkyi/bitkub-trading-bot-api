@@ -55,6 +55,20 @@ class Position(Base):
     exit_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     meta: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
+    # -- adaptive risk (additive; pre-existing rows are LEGACY) -------------
+    # Chosen once at entry; the position is managed by this logic for life.
+    exit_policy: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="LEGACY", server_default="LEGACY"
+    )
+    exit_stage: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    # Immutable snapshot of the effective risk/exit configuration at entry.
+    # Later settings changes never rewrite it.
+    risk_plan: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    risk_decision_id: Mapped[int | None] = mapped_column(
+        ForeignKey("risk_decisions.id", ondelete="SET NULL"), nullable=True
+    )
+    settings_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     @property
     def is_open(self) -> bool:
         return self.status in {PositionStatus.OPEN.value, PositionStatus.PARTIALLY_CLOSED.value}
@@ -102,6 +116,14 @@ class Trade(Base):
     closed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
     hold_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     exit_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    # -- adaptive risk (additive) --------------------------------------------
+    exit_policy: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="LEGACY", server_default="LEGACY"
+    )
+    # THB lost if this closed quantity had hit its initial stop (1R).
+    initial_risk_thb: Mapped[Decimal | None] = mapped_column(nullable=True)
+    r_multiple: Mapped[Decimal | None] = mapped_column(nullable=True)
 
     @property
     def is_win(self) -> bool:

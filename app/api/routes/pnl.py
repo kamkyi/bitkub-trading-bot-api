@@ -7,10 +7,11 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Query
+from fastapi.concurrency import run_in_threadpool
 
 from app.api.deps import CurrentUser, DbSession
 from app.core.enums import TradingMode
-from app.services import bot_state, pnl, settings_service
+from app.services import bot_state, pnl, portfolio, settings_service
 from app.services.execution.factory import effective_mode
 from app.services.fees import ZERO, infrastructure_cost_for_period, q_money
 from app.services.order_manager import open_positions
@@ -195,6 +196,43 @@ def overview(db: DbSession, _user: CurrentUser) -> dict[str, Any]:
         "positions": position_views,
         "engine": engine.status(),
     }
+
+
+@router.get("/portfolio/equity")
+async def portfolio_equity(db: DbSession, _user: CurrentUser) -> dict[str, Any]:
+    """Total equity = available THB + open positions at current prices. Read-only.
+
+    Cash and positions always come from the effective mode only; an executor of a
+    different mode, or an unreadable balance, reports cash as unknown.
+    """
+    from app.runtime.engine import engine
+
+    mode = effective_mode()
+    executor = engine.executor
+    cash = (
+        await executor.available_quote_balance("THB")
+        if getattr(executor, "mode", None) is mode
+        else None
+    )
+
+    def _build() -> dict[str, Any]:
+        cfg = settings_service.load(db)
+        held = portfolio.held_positions(db, mode)
+        quotes: dict[str, portfolio.PriceQuote] = {}
+        for symbol in {h.symbol for h in held}:
+            ticker = engine.market_data.get_cached_ticker(symbol)
+            if ticker is not None:
+                quotes[symbol] = portfolio.PriceQuote(ticker.last, ticker.fetched_at)
+        fallback = {
+            p.id: portfolio.PriceQuote(p.last_price, p.last_price_at)
+            for p in open_positions(db, mode)
+            if p.last_price is not None
+        }
+        return portfolio.build(
+            db, mode, cfg, cash=cash, quotes=quotes, now=datetime.now(UTC), fallback=fallback
+        )
+
+    return await run_in_threadpool(_build)
 
 
 @router.get("/wallet")

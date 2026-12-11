@@ -48,6 +48,8 @@ class Ticker:
     high_24h: Decimal | None
     low_24h: Decimal | None
     fetched_at: datetime
+    # Only the websocket ticker reports this; None means "not reported", not "open".
+    is_frozen: bool | None = None
 
     @property
     def spread(self) -> Decimal | None:

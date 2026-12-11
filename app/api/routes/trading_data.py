@@ -8,14 +8,15 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.deps import CurrentUser, DbSession, require_csrf
 from app.core.enums import ExitReason, OrderSide, Timeframe
 from app.core.errors import NotFoundError
-from app.db.models import Order, Position, Trade
+from app.core.logging import redact_value
+from app.db.models import Order, Position, RiskDecision, Trade
 from app.exchanges.bitkub import symbols as sym
-from app.services import candle_store, scanner, settings_service
+from app.services import candle_store, order_state, scanner, settings_service, trade_plan
 from app.services.execution.factory import effective_mode
 from app.services.position_manager import position_summary
 
@@ -35,17 +36,31 @@ def list_signals(
     symbol: str | None = None,
 ) -> dict[str, Any]:
     rows = scanner.latest_signals(db, limit=limit, symbol=symbol)
-    return {"signals": [scanner.signal_to_dict(s) for s in rows]}
+    decisions = _decision_ids(db, [s.id for s in rows])
+    return {"signals": [scanner.signal_to_dict(s) | {"risk_decision_id": decisions.get(s.id)} for s in rows]}
 
 
 @router.get("/signals/latest")
 def latest_signals(db: DbSession, _user: CurrentUser) -> dict[str, Any]:
     """One signal per watched market, ranked best-first — the opportunity scanner."""
     rows = scanner.latest_signal_per_symbol(db)
+    decisions = _decision_ids(db, [s.id for s in rows])
     return {
-        "signals": [scanner.signal_to_dict(s) for s in rows],
+        "signals": [scanner.signal_to_dict(s) | {"risk_decision_id": decisions.get(s.id)} for s in rows],
         "generated_at": datetime.now(UTC).isoformat(),
     }
+
+
+def _decision_ids(db, signal_ids: list[int]) -> dict[int, int]:  # noqa: ANN001
+    """Latest risk decision per signal (only BUY candidates have one)."""
+    if not signal_ids:
+        return {}
+    rows = db.execute(
+        select(RiskDecision.signal_id, func.max(RiskDecision.id))
+        .where(RiskDecision.signal_id.in_(signal_ids))
+        .group_by(RiskDecision.signal_id)
+    ).all()
+    return {signal_id: decision_id for signal_id, decision_id in rows}
 
 
 @router.get("/positions")
@@ -67,8 +82,45 @@ def list_positions(
     out = []
     for position in rows:
         price = engine.market_data.reference_price(db, position.symbol)
-        out.append(position_summary(position, price))
-    return {"positions": out, "mode": mode.value}
+        pending = order_state.active_orders(db, mode.value, intent="EXIT", position_id=position.id)
+        out.append(position_summary(position, price) | {"pending_exit": bool(pending)})
+    active_statuses = {"OPEN", "PARTIALLY_CLOSED"}
+    active = [row for row in out if row["status"] in active_statuses]
+    historical = [row for row in out if row["status"] not in active_statuses]
+
+    def total(rows: list[dict[str, Any]], field: str) -> str:
+        return str(sum((Decimal(row[field]) for row in rows), Decimal("0")))
+
+    status_counts: dict[str, int] = {}
+    for row in out:
+        status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
+
+    return {
+        "positions": out,
+        "mode": mode.value,
+        "summary": {
+            "returned_count": len(out),
+            "active_count": len(active),
+            "historical_count": len(historical),
+            "status_counts": status_counts,
+            "deployed_cost_basis": total(active, "remaining_cost_basis"),
+            "market_value": total(active, "market_value"),
+            "unrealized_pnl": total(active, "unrealized_pnl"),
+            "realized_pnl": total(out, "realized_pnl"),
+        },
+    }
+
+
+@router.get("/positions/{position_id}/plan")
+def position_plan(position_id: int, db: DbSession, _user: CurrentUser) -> dict[str, Any]:
+    """The Trade Plan: current protection, levels, and what the trade can still lose."""
+    from app.runtime.engine import engine
+
+    position = db.get(Position, position_id)
+    if position is None or position.mode != effective_mode().value:
+        raise NotFoundError(f"Position {position_id} does not exist.")
+    price = engine.market_data.reference_price(db, position.symbol)
+    return trade_plan.build(db, position, price, settings_service.load(db))
 
 
 @router.post("/positions/{position_id}/close")
@@ -141,7 +193,14 @@ def list_orders(
                 "slippage_cost": str(o.slippage_cost),
                 "created_at": o.created_at.isoformat(),
                 "closed_at": o.closed_at.isoformat() if o.closed_at else None,
-                "error": o.error,
+                # Redacted and bounded; the UI shows the safe error_code instead.
+                "error": _safe_error(o.error),
+                "error_code": o.error_code,
+                "risk_decision_id": o.risk_decision_id,
+                "settings_version": o.settings_version,
+                "expected_price": str(o.reference_price) if o.reference_price is not None else None,
+                "slippage_pct": _slippage_pct(o),
+                "submitted_at": o.submitted_at.isoformat() if o.submitted_at else None,
                 "fills": [
                     {
                         "price": str(f.price),
@@ -157,6 +216,42 @@ def list_orders(
         ],
         "mode": mode.value,
     }
+
+
+@router.get("/orders/{order_id}/events")
+def order_events(order_id: int, db: DbSession, _user: CurrentUser) -> dict[str, Any]:
+    """Every state the order passed through — the lifecycle timeline."""
+    order = db.get(Order, order_id)
+    if order is None or order.mode != effective_mode().value:
+        raise NotFoundError(f"Order {order_id} does not exist.")
+    return {
+        "order_id": order.id,
+        "status": order.status,
+        "events": [
+            {
+                "ts": e.ts.isoformat(),
+                "from": e.from_status,
+                "to": e.to_status,
+                "reason_code": e.reason_code,
+                "detail": _safe_error(e.detail),
+            }
+            for e in order_state.events_for(db, order.id)
+        ],
+    }
+
+
+def _safe_error(text: str | None) -> str | None:
+    if not text:
+        return None
+    return str(redact_value(text))[:300]
+
+
+def _slippage_pct(order: Order) -> str | None:
+    ref, avg = order.reference_price, order.avg_fill_price
+    if not ref or not avg or ref <= 0:
+        return None
+    adverse = (avg - ref) if order.side == OrderSide.BUY.value else (ref - avg)
+    return str((adverse / ref * Decimal("100")).quantize(Decimal("0.0001")))
 
 
 @router.get("/trades")
@@ -193,6 +288,9 @@ def list_trades(
                 "hold_seconds": t.hold_seconds,
                 "exit_reason": t.exit_reason,
                 "is_win": t.is_win,
+                "exit_policy": t.exit_policy,
+                "initial_risk_thb": str(t.initial_risk_thb) if t.initial_risk_thb is not None else None,
+                "r_multiple": str(t.r_multiple) if t.r_multiple is not None else None,
             }
             for t in rows
         ],

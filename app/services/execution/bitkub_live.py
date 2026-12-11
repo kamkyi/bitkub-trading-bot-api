@@ -17,8 +17,14 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 
-from app.core.enums import OrderSide, OrderStatus, OrderType, TradingMode
-from app.core.errors import ExchangeError, LiveTradingNotAllowedError
+from app.core.enums import OrderErrorCode, OrderSide, OrderStatus, OrderType, TradingMode
+from app.core.errors import (
+    ExchangeAuthError,
+    ExchangeError,
+    InsufficientBalanceError,
+    LiveTradingNotAllowedError,
+    ValidationError,
+)
 from app.core.logging import get_logger
 from app.exchanges.base import ExchangeOrder
 from app.exchanges.bitkub import symbols as sym
@@ -32,6 +38,23 @@ logger = get_logger(__name__)
 # Give the exchange a moment to register the fill before reading it back.
 ORDER_CONFIRM_DELAY_SECONDS = 0.75
 ORDER_CONFIRM_ATTEMPTS = 3
+
+
+def _exchange_definitely_refused(exc: Exception) -> bool:
+    """True only when we KNOW the order was not placed.
+
+    * the exchange answered with a Bitkub error code;
+    * the exchange answered with an HTTP 4xx status (the request was refused);
+    * insufficient balance / validation / auth — refusals, not ambiguity.
+    Timeouts, transport errors, 5xx and unreadable 2xx bodies are ambiguous.
+    """
+    details = getattr(exc, "details", None) or {}
+    if details.get("bitkub_error_code") is not None:
+        return True
+    if isinstance(exc, InsufficientBalanceError | ValidationError | ExchangeAuthError):
+        return True
+    status = details.get("status")
+    return isinstance(status, int) and 400 <= status < 500
 
 
 class BitkubOrderExecutionService(OrderExecutionService):
@@ -83,15 +106,32 @@ class BitkubOrderExecutionService(OrderExecutionService):
         except LiveTradingNotAllowedError:
             # Deliberately NOT caught here — the caller must see the refusal.
             raise
-        except ExchangeError as exc:
+        except (ExchangeError, ValidationError, InsufficientBalanceError) as exc:
+            definitive = _exchange_definitely_refused(exc)
             logger.error(
                 "live.placement_failed",
-                extra={"symbol": canonical, "side": request.side.value, "error_type": type(exc).__name__},
+                extra={
+                    "symbol": canonical, "side": request.side.value,
+                    "error_type": type(exc).__name__, "definitive": definitive,
+                },
             )
+            if definitive:
+                # The exchange answered "no" (or nothing was sent): not placed.
+                return ExecutionResult(
+                    status=OrderStatus.REJECTED,
+                    error=f"{type(exc).__name__}: {exc}",
+                    error_code=(
+                        OrderErrorCode.INSUFFICIENT_BALANCE.value
+                        if isinstance(exc, InsufficientBalanceError)
+                        else OrderErrorCode.EXCHANGE_REJECTED.value
+                    ),
+                )
+            # A timeout, transport error, 5xx or unreadable success response
+            # may still have reached the exchange: the outcome is UNKNOWN.
             return ExecutionResult(
-                status=OrderStatus.FAILED,
+                status=OrderStatus.UNKNOWN,
                 error=f"{type(exc).__name__}: {exc}",
-                # A timeout or transport error may still have reached the exchange.
+                error_code=OrderErrorCode.TIMEOUT_UNKNOWN.value,
                 requires_reconciliation=True,
             )
 

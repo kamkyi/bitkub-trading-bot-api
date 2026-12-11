@@ -11,17 +11,17 @@ GET /api/v3/market/ticker         ``"symbol": "ADA_THB"``      BASE_QUOTE
 GET /tradingview/history          ``symbol=BTC_THB``           BASE_QUOTE
 GET /api/v3/market/my-open-orders ``sym=btc_thb``              BASE_QUOTE
 POST /api/v3/market/place-bid     ``{"sym": "thb_btc"}``       QUOTE_BASE (legacy)
-POST /api/v3/market/cancel-order  "currently thb_btc;          QUOTE_BASE ->
-                                   will change to btc_thb"      BASE_QUOTE
+POST /api/v3/market/place-ask     ``{"sym": "btc_thb"}``       BASE_QUOTE
+POST /api/v3/market/cancel-order  ``{"sym": "btc_thb"}``       BASE_QUOTE
 wss://.../websocket-api           ``market.ticker.thb_btc``    QUOTE_BASE
 ===============================  ==========================  =================
 
 Canonical internal form is **BASE_QUOTE uppercase** (``BTC_THB``). The ordering
 used in *private trading request bodies* is left configurable via
-``BITKUB_PRIVATE_SYMBOL_FORMAT`` because the official documentation states the
-migration is in progress and does not give a date. This is an UNVERIFIED
-behaviour: see ``docs/BITKUB_API.md``. It only affects live trading, which is
-disabled by default.
+``BITKUB_PRIVATE_SYMBOL_FORMAT`` because the current parameter specification
+says BASE_QUOTE while the current place-bid example still shows QUOTE_BASE.
+This is an UNVERIFIED behaviour: see ``docs/BITKUB_API.md``. It only affects
+live trading, which is disabled by default.
 """
 
 from __future__ import annotations
