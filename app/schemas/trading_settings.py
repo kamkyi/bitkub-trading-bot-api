@@ -70,6 +70,10 @@ class TrailingStopConfig(BaseModel):
     # Move the stop to entry once this unrealised gain (%) is reached.
     breakeven_enabled: bool = True
     breakeven_trigger_pct: Decimal = Field(default=Decimal("0.8"), ge=Decimal("0.05"), le=Decimal("100"))
+    # Extra NET profit protected above estimated round-trip fees. Used by the
+    # recommended LEGACY fallback; adaptive AUTO freezes the equivalent rule
+    # into each position's policy profile.
+    profit_floor_pct: Decimal = Field(default=Decimal("0"), ge=Decimal("0"), le=Decimal("100"))
 
 
 class TakeProfitConfig(BaseModel):

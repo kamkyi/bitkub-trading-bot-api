@@ -204,7 +204,7 @@ def test_manual_policy_uses_operator_multipliers(s):
 
 def test_plan_explains_itself(s):
     plan = plan_entry(PolicyMode.AUTO, inputs(), s)
-    assert plan.version == "atr-auto-v1"
+    assert plan.version == "atr-auto-v2-net-profit-trail"
     for key in ("btc", "volatility", "pump", "stop", "reward_risk", "sizing"):
         assert key in plan.inputs
     assert any("Effective risk" in r for r in plan.reasons)
@@ -242,7 +242,7 @@ async def test_paper_auto_entry_records_full_explanation(db, engine_factory, set
     row = db.execute(select(RiskDecision)).scalars().one()
     assert row.outcome in {"APPROVED", "REDUCED"}
     assert row.policy_mode == "AUTO"
-    assert row.policy_version == "atr-auto-v1"
+    assert row.policy_version == "atr-auto-v2-net-profit-trail"
     assert row.volatility_regime == "NORMAL"
     assert row.atr_stop_multiplier == D("1.8")
     assert row.stop_price == D("98.02")

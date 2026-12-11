@@ -132,13 +132,15 @@ def test_risk_status_names_exposure_block_with_current_and_limit(client, db):
 
 def test_risk_status_exposes_the_auto_profile_table_read_only(client):
     policy = client.get("/api/risk/status").json()["policy"]
-    assert policy["auto_version"] == "atr-auto-v1"
+    assert policy["auto_version"] == "atr-auto-v2-net-profit-trail"
     by_regime = {p["regime"]: p for p in policy["auto_profiles"]}
     assert set(by_regime) == {"LOW", "NORMAL", "HIGH"}  # EXTREME has no profile: no trade
     high = by_regime["HIGH"]
     assert (high["atr_stop_multiplier"], high["atr_trail_multiplier"], high["size_multiplier"]) == ("2.2", "3.0", "0.7")
     assert (high["profit_lock_trigger_r"], high["partial_trigger_r"], high["trail_trigger_r"]) == ("1.0", "1.5", "2.0")
     assert high["partial_fraction"] == "0.33"
+    assert high["partial_enabled"] is False
+    assert (high["net_profit_trigger_pct"], high["net_profit_floor_pct"], high["trail_drawdown_pct"]) == ("0.7", "0.6", "1.0")
 
 
 def test_risk_status_db_work_runs_off_the_event_loop(client, monkeypatch):
@@ -409,6 +411,28 @@ def test_live_policy_cannot_be_switched_from_the_dashboard(client):
     assert settings_body["environment"]["adaptive_policy_live_allowed"] is False
 
 
+def test_recommended_settings_endpoint_is_versioned_and_keeps_live_guard(client):
+    before = client.get("/api/settings").json()
+    response = client.post(
+        "/api/settings/recommended", headers={env.csrf_header_name: CSRF}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["version"] == before["version"] + 1
+    assert body["preset"] == {
+        "name": "recommended-auto-v2",
+        "net_profit_trigger_pct": "0.7",
+        "net_profit_floor_pct": "0.6",
+        "trail_drawdown_pct": "1.0",
+        "live_policy_applied": "LEGACY",
+    }
+    settings = body["settings"]
+    assert settings["paper_policy"] == "AUTO"
+    assert settings["live_policy"] == "LEGACY"
+    assert settings["trading_enabled"] is False
+    assert settings["allocated_capital_thb"] == before["settings"]["allocated_capital_thb"]
+
+
 def test_trade_plan_levels(client, db):
     profile = profile_for(PolicyMode.AUTO, VolatilityRegime.NORMAL, TradingSettings())
     position = Position(
@@ -416,16 +440,17 @@ def test_trade_plan_levels(client, db):
         avg_entry_price=D("100"), cost_basis=D("1000"), entry_fees=D("2.5"), stop_price=D("100.7"),
         initial_stop_price=D("98"), trailing_high_price=D("103"), last_price=D("103"),
         exit_policy="ADAPTIVE", exit_stage="PROFIT_PROTECTION", breakeven_moved=True,
-        risk_plan={"policy_mode": "AUTO", "policy_version": "atr-auto-v1", "profile": profile.to_dict(),
+        risk_plan={"policy_mode": "AUTO", "policy_version": "atr-auto-v2-net-profit-trail", "profile": profile.to_dict(),
                    "regime": "NORMAL", "round_trip_cost_rate": "0.007"},
     )
     db.add(position)
     db.commit()
     plan = client.get(f"/api/positions/{position.id}/plan").json()
     assert plan["state"] == "PROFIT_PROTECTION"
-    assert plan["profit_protection_level"] == "102.00"   # entry + 1R
-    assert plan["partial_level"] == "103.00"              # entry + 1.5R
-    assert plan["trailing_activation_level"] == "104.00"  # entry + 2R
+    assert plan["profit_protection_level"] == "101.40"  # costs + 0.7% net
+    assert plan["profit_floor_level"] == "101.30"       # costs + 0.6% net
+    assert plan["partial_level"] is None
+    assert plan["trailing_activation_level"] == "101.40"
     assert plan["r_now"] == "1.50"
     # Entry + 0.7% round-trip cost is BREAK-EVEN protection, not locked profit:
     # with pessimistic stop slippage a stop-out here nets about -0.03 THB.

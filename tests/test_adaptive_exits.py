@@ -7,6 +7,7 @@ Entry 100, initial stop 98 => R = 2.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -17,7 +18,15 @@ from app.services.risk_policy.exits import ExitInputs, evaluate, ratchet
 from app.services.risk_policy.policy import profile_for
 
 D = Decimal
-PROFILE = profile_for(PolicyMode.AUTO, VolatilityRegime.NORMAL, TradingSettings())
+AUTO_PROFILE = profile_for(PolicyMode.AUTO, VolatilityRegime.NORMAL, TradingSettings())
+# A frozen v1 position must keep its original R/ATR behavior after deployment.
+PROFILE = replace(
+    AUTO_PROFILE,
+    partial_enabled=True,
+    net_profit_trigger_pct=None,
+    net_profit_floor_pct=None,
+    trail_drawdown_pct=None,
+)
 COST = D("0.007")
 LOCK = D("100.700")  # 100 x 1.007
 
@@ -148,3 +157,50 @@ def test_invalid_initial_risk_freezes_stages_but_stop_still_works():
 def test_below_one_r_nothing_changes(price):
     d = step(price)
     assert d.stop == D("98") and d.stage is ExitStage.INITIAL_RISK and d.action is None
+
+
+def auto_step(price, *, stop=D("98"), high=None, stage=ExitStage.INITIAL_RISK, trend=True):
+    return evaluate(
+        ExitInputs(
+            entry=D("100"), initial_stop=D("98"), current_stop=stop,
+            highest_price=high, stage=stage, partial_done=False,
+            price=D(str(price)), atr=D("1"), trend_ok=trend,
+            round_trip_cost_rate=COST,
+        ),
+        AUTO_PROFILE,
+    )
+
+
+def test_auto_v2_uses_net_threshold_and_floor_after_costs():
+    below = auto_step("101.399")
+    assert below.stage is ExitStage.INITIAL_RISK and below.stop == D("98")
+
+    triggered = auto_step("101.4")
+    assert triggered.stage is ExitStage.TRAILING
+    assert triggered.stop == D("101.300")  # 0.7% costs + 0.6% protected net
+    assert triggered.action is None
+    assert triggered.stage_changes == [("INITIAL_RISK", "TRAILING")]
+
+    reversal = auto_step(
+        "101.29", stop=triggered.stop, high=triggered.highest_price,
+        stage=triggered.stage,
+    )
+    assert reversal.action == "FULL"
+    assert reversal.reason is ExitReason.TRAILING_STOP
+
+
+def test_auto_v2_peak_at_nine_percent_exits_near_eight_percent():
+    peak = auto_step("109")
+    assert peak.stop == D("108.0")
+    assert peak.action is None
+
+    pullback = auto_step("108", stop=peak.stop, high=peak.highest_price, stage=peak.stage)
+    assert pullback.action == "FULL"
+    assert pullback.reason is ExitReason.TRAILING_STOP
+
+
+def test_auto_v2_has_no_fixed_take_profit_or_partial_exit():
+    winner = auto_step("125")
+    assert winner.stop == D("124.0")
+    assert winner.action is None
+    assert AUTO_PROFILE.partial_enabled is False

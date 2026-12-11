@@ -1,7 +1,11 @@
 """Adaptive exit state machine — pure and deterministic.
 
-    INITIAL_RISK ──high >= lock R──► PROFIT_PROTECTION ──high >= trail R──► TRAILING
-          (the optional one-time partial is an action, recorded as partial_done)
+    INITIAL_RISK ──high >= trigger──► TRAILING
+
+New AUTO profiles use cost-aware net-profit percentages: at the configured net
+trigger they install a net-profit floor and then follow the peak by a fixed
+number of percentage points. Frozen v1 and MANUAL profiles retain the R/ATR
+stages and optional one-time partial exit.
 
 Guarantees, each covered by tests:
 
@@ -11,8 +15,8 @@ Guarantees, each covered by tests:
   +2% to +10% moves straight to the right stage instead of replaying every
   step; at most ONE exit action is produced per evaluation.
 * Exit priority: stop hit (incl. a gap through it) > trend invalidation while
-  trailing > the one-time partial. There is no fixed full take-profit — a
-  winner runs until the trailing stop or the trend says otherwise.
+  trailing > an optional one-time partial. There is no fixed full take-profit
+  in AUTO — a winner runs until the trailing stop or trend says otherwise.
 * All parameters come from the position's frozen profile, never from the
   current settings.
 """
@@ -93,7 +97,38 @@ def evaluate(inputs: ExitInputs, profile: PolicyProfile) -> ExitDecision:
         candidates: list[Decimal] = []
 
         # -- profit protection -------------------------------------------------
-        if gain_r_high >= profile.profit_lock_trigger_r:
+        percentage_exit = all(
+            value is not None
+            for value in (
+                profile.net_profit_trigger_pct,
+                profile.net_profit_floor_pct,
+                profile.trail_drawdown_pct,
+            )
+        )
+        if percentage_exit:
+            trigger = entry * (
+                Decimal("1")
+                + inputs.round_trip_cost_rate
+                + profile.net_profit_trigger_pct / HUNDRED
+            )
+            record["net_profit_trigger_price"] = str(trigger)
+            if high >= trigger:
+                floor = entry * (
+                    Decimal("1")
+                    + inputs.round_trip_cost_rate
+                    + profile.net_profit_floor_pct / HUNDRED
+                )
+                peak_trail = high - entry * profile.trail_drawdown_pct / HUNDRED
+                candidates.extend((floor, peak_trail))
+                if _RANK[stage] < _RANK[ExitStage.TRAILING]:
+                    changes.append((stage.value, ExitStage.TRAILING.value))
+                    stage = ExitStage.TRAILING
+                    explanation.append(
+                        f"Estimated net profit reached {profile.net_profit_trigger_pct}%: "
+                        f"locking at least {profile.net_profit_floor_pct}% net and trailing "
+                        f"{profile.trail_drawdown_pct} percentage point(s) below the peak."
+                    )
+        elif gain_r_high >= profile.profit_lock_trigger_r:
             lock = entry * (Decimal("1") + inputs.round_trip_cost_rate) + profile.profit_lock_r * risk
             candidates.append(lock)
             if _RANK[stage] < _RANK[ExitStage.PROFIT_PROTECTION]:
@@ -104,7 +139,7 @@ def evaluate(inputs: ExitInputs, profile: PolicyProfile) -> ExitDecision:
                 )
 
         # -- trailing --------------------------------------------------------------
-        if gain_r_high >= profile.trail_trigger_r:
+        if not percentage_exit and gain_r_high >= profile.trail_trigger_r:
             cap = high * (Decimal("1") - profile.max_trail_distance_pct / HUNDRED)
             if inputs.atr is not None and inputs.atr > 0:
                 trail = max(high - inputs.atr * profile.atr_trail_multiplier, cap)

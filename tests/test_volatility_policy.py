@@ -196,13 +196,15 @@ def test_paper_defaults_to_auto():
 
 def test_auto_profile_table_is_pinned():
     s = TradingSettings()
-    assert AUTO_POLICY_VERSION == "atr-auto-v1"
+    assert AUTO_POLICY_VERSION == "atr-auto-v2-net-profit-trail"
     low = profile_for(PolicyMode.AUTO, VolatilityRegime.LOW, s)
     normal = profile_for(PolicyMode.AUTO, VolatilityRegime.NORMAL, s)
     high = profile_for(PolicyMode.AUTO, VolatilityRegime.HIGH, s)
     assert (low.atr_stop_multiplier, low.atr_trail_multiplier, low.size_multiplier) == (D("1.5"), D("2.0"), D("1.0"))
     assert (normal.atr_stop_multiplier, normal.atr_trail_multiplier, normal.size_multiplier) == (D("1.8"), D("2.5"), D("1.0"))
     assert (high.atr_stop_multiplier, high.atr_trail_multiplier, high.size_multiplier) == (D("2.2"), D("3.0"), D("0.7"))
+    assert normal.partial_enabled is False
+    assert (normal.net_profit_trigger_pct, normal.net_profit_floor_pct, normal.trail_drawdown_pct) == (D("0.7"), D("0.6"), D("1.0"))
     assert profile_for(PolicyMode.AUTO, VolatilityRegime.EXTREME, s) is None
     assert profile_for(PolicyMode.LEGACY, VolatilityRegime.NORMAL, s) is None
 

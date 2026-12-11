@@ -62,7 +62,8 @@ async def test_auto_entry_creates_an_adaptive_position_with_a_frozen_plan(db, bo
     assert position.exit_policy == "ADAPTIVE" and position.exit_stage == "INITIAL_RISK"
     assert position.take_profit_price is None              # no fixed full take-profit
     plan = position.risk_plan
-    assert plan["profile"]["name"] == "AUTO_NORMAL" and plan["policy_version"] == "atr-auto-v1"
+    assert plan["profile"]["name"] == "AUTO_NORMAL"
+    assert plan["policy_version"] == "atr-auto-v2-net-profit-trail"
     assert plan["initial_stop"] == "98.02" and plan["settings_version"] == 1
     assert "entry_fill_price" in plan
 
@@ -82,26 +83,25 @@ async def test_settings_change_does_not_rewrite_an_open_plan(db, bot, settings):
 async def test_full_adaptive_lifecycle_through_the_engine(db, bot, settings):
     adaptive_position(db)
 
-    p = await tick(bot, db, settings, "102")                 # 1R
-    assert (p.exit_stage, p.stop_price) == ("PROFIT_PROTECTION", D("100.700"))
+    p = await tick(bot, db, settings, "102")  # above costs + 0.7% net
+    assert (p.exit_stage, p.stop_price) == ("TRAILING", D("101.300000000000"))
 
-    p = await tick(bot, db, settings, "103")                 # 1.5R -> one partial
-    assert p.partial_tp_taken is True and p.status == "PARTIALLY_CLOSED"
-    remaining = p.base_qty
-    p = await tick(bot, db, settings, "103")                 # same price: no second partial
-    assert p.base_qty == remaining
+    p = await tick(bot, db, settings, "103")  # keep the full winner running
+    assert p.partial_tp_taken is False and p.status == "OPEN"
+    assert p.stop_price == D("102.000000000000")
 
-    p = await tick(bot, db, settings, "110")                 # trailing (no candles => % cap)
-    assert p.exit_stage == "TRAILING" and p.stop_price == D("101.20")
+    p = await tick(bot, db, settings, "110")
+    assert p.exit_stage == "TRAILING" and p.stop_price == D("109.000000000000")
 
-    p = await tick(bot, db, settings, "101")                 # reversal through the stop
+    p = await tick(bot, db, settings, "108.9")  # one percentage-point pullback
     assert p.status == "STOPPED_OUT" and p.exit_reason == "TRAILING_STOP"
 
     trades = db.execute(select(Trade).order_by(Trade.id)).scalars().all()
-    assert len(trades) == 2 and all(t.exit_policy == "ADAPTIVE" for t in trades)
+    assert len(trades) == 1 and all(t.exit_policy == "ADAPTIVE" for t in trades)
     assert trades[-1].r_multiple is not None and trades[-1].r_multiple > 0
     events = {a.event_type for a in db.execute(select(AuditLog)).scalars()}
-    assert {"PROFIT_LOCK_ACTIVATED", "TRAILING_ACTIVATED", "STOP_UPDATED", "PARTIAL_EXIT_REQUESTED"} <= events
+    assert {"TRAILING_ACTIVATED", "STOP_UPDATED"} <= events
+    assert "PARTIAL_EXIT_REQUESTED" not in events
 
 
 async def test_stop_hit_is_not_resent_while_an_exit_is_live(db, bot, settings):

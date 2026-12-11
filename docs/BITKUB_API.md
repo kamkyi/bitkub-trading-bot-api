@@ -21,7 +21,7 @@ What this bot actually calls, what is verified, and what is **not**.
 | GET | `/api/v3/market/ticker` | Last price, 24h change, 24h volume |
 | GET | `/api/v3/market/depth` | Order book, for spread and liquidity checks |
 | GET | `/tradingview/history` | OHLCV candle history |
-| WSS | `wss://api.bitkub.com/websocket-api/{streams}` | Live ticker / trade stream |
+| WSS | `wss://api.bitkub.com/websocket-api/{streams}` | Live ticker stream |
 
 ### Private, signed
 
@@ -77,8 +77,8 @@ signature or body. Raw headers are never logged.
 
 ## 3. ⚠️ Symbol ordering — the one genuinely ambiguous area
 
-Bitkub is mid-migration between two symbol orderings and the official docs are
-explicitly inconsistent:
+Bitkub's current official docs are explicitly inconsistent between the
+place-bid parameter specification and example:
 
 | Endpoint | Documented example | Ordering |
 | --- | --- | --- |
@@ -87,7 +87,8 @@ explicitly inconsistent:
 | `GET /tradingview/history` | `symbol=BTC_THB` | BASE_QUOTE |
 | `GET /api/v3/market/my-open-orders` | `sym=btc_thb` | BASE_QUOTE |
 | `POST /api/v3/market/place-bid` | `{"sym": "thb_btc"}` | **QUOTE_BASE (legacy)** |
-| `POST /api/v3/market/cancel-order` | docs say "currently `thb_btc`; will change to `btc_thb`" | **in migration** |
+| `POST /api/v3/market/place-ask` | current example uses `btc_thb` | BASE_QUOTE |
+| `POST /api/v3/market/cancel-order` | current example uses `btc_thb` | BASE_QUOTE |
 | WebSocket stream | `market.ticker.thb_btc` | QUOTE_BASE |
 
 ### How this is handled
@@ -104,8 +105,8 @@ Internally every symbol is the canonical `BASE_QUOTE` uppercase form
 ### UNVERIFIED: `BITKUB_PRIVATE_SYMBOL_FORMAT`
 
 The ordering used in **private trading request bodies** is exposed as an
-environment setting because the documentation states the migration is in
-progress and gives no date:
+environment setting because the current place-bid parameter specification says
+`btc_thb` while its example still uses `thb_btc`:
 
 ```bash
 BITKUB_PRIVATE_SYMBOL_FORMAT=base_quote   # BTC_THB  (default; the documented destination)
@@ -126,8 +127,11 @@ setting and restart.
 ## 4. Deprecations tracked
 
 - **v3 wallet endpoints.** `/api/v3/market/wallet` and `/api/v3/market/balances`
-  were deprecated on **2026-06-09**. This bot uses `GET /api/v4/wallet/balances`
+  were removed on **2026-05-26**. This bot uses `GET /api/v4/wallet/balances`
   and does not fall back to the v3 paths.
+- **Public trade WebSocket.** `market.trade.<symbol>` closed on **2026-05-18**.
+  This bot does not use it; it uses the still-documented `market.ticker.<symbol>`
+  stream and ignores trade-stream messages.
 
 ---
 

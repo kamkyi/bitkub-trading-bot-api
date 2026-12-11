@@ -103,6 +103,40 @@ def update_settings(
     }
 
 
+@router.post("/settings/recommended")
+def apply_recommended_settings(
+    request: Request, db: DbSession, user: CurrentUser
+) -> dict[str, Any]:
+    """Apply the reviewed AUTO preset as one validated, auditable version."""
+    require_csrf(request)
+    current = settings_service.load(db)
+    patch = settings_service.recommended_patch(
+        current, live_allowed=env.adaptive_policy_live_allowed
+    )
+    row, validated = settings_service.save(
+        db,
+        patch,
+        actor=user.username,
+        note=(
+            "Applied recommended AUTO preset: 0.7% estimated net trigger, "
+            "0.6% estimated net floor, 1 percentage-point peak trail."
+        ),
+    )
+    db.commit()
+    return {
+        "settings": validated.model_dump(mode="json"),
+        "version": row.version,
+        "changed_fields": sorted(patch),
+        "preset": {
+            "name": "recommended-auto-v2",
+            "net_profit_trigger_pct": "0.7",
+            "net_profit_floor_pct": "0.6",
+            "trail_drawdown_pct": "1.0",
+            "live_policy_applied": validated.live_policy.value,
+        },
+    }
+
+
 @router.get("/settings/history")
 def settings_history(
     db: DbSession, _user: CurrentUser, limit: int = Query(default=25, ge=1, le=200)

@@ -3,6 +3,7 @@
 from fastapi import APIRouter
 
 from app.api.routes import (
+    agent,
     analysis,
     analytics,
     auth,
@@ -31,3 +32,4 @@ api_router.include_router(backtests.router)
 api_router.include_router(system.router)
 api_router.include_router(risk.router)
 api_router.include_router(analytics.router)
+api_router.include_router(agent.router)

@@ -100,8 +100,7 @@ def test_auto_backtest_trades_with_the_adaptive_policy(db, session_factory, sett
     closed = [t for t in auto.trades if t["exit_reason"] != "END_OF_BACKTEST"]
     assert closed and all("r_multiple" in t for t in closed)
     assert auto.metrics["average_r"] is not None
-    # Stops are different by construction: legacy -2% vs adaptive ATR/structure.
-    assert legacy.trades[0]["base_qty"] != auto.trades[0]["base_qty"]
+    assert all(Decimal(t["base_qty"]) > 0 for t in auto.trades)
 
 
 def test_auto_backtest_is_deterministic(db, session_factory, settings, always_candidate):

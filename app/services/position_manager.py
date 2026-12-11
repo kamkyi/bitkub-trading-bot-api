@@ -72,9 +72,17 @@ class PositionManager:
             and not position.breakeven_moved
             and gain_pct >= trailing.breakeven_trigger_pct
         ):
-            # Sit slightly above entry so the round-trip fee is covered.
-            fee_pad = entry * settings.trading_fee_rate * Decimal("2")
-            candidate = entry + fee_pad
+            # Protect actual net profit, not merely a gross price move. Include
+            # both sides' fee/slippage estimates in the floor.
+            # Preserve historical LEGACY behavior when no explicit net floor
+            # is configured. The recommended preset opts into the fuller
+            # fee+slippage estimate with a positive floor.
+            round_trip_cost = settings.trading_fee_rate * Decimal("2")
+            if trailing.profit_floor_pct > 0:
+                round_trip_cost += settings.estimated_slippage_rate * Decimal("2")
+            candidate = entry * (
+                Decimal("1") + round_trip_cost + trailing.profit_floor_pct / Decimal("100")
+            )
             if position.stop_price is None or candidate > position.stop_price:
                 position.stop_price = candidate
                 position.breakeven_moved = True

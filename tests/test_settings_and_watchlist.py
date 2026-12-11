@@ -123,6 +123,29 @@ def test_save_merges_nested_objects(db, session_factory):
     assert loaded.stop_loss.atr_multiplier == Decimal("1.8")  # sibling preserved
 
 
+def test_recommended_patch_preserves_capital_and_enforces_net_profit_rules():
+    current = TradingSettings(
+        allocated_capital_thb=Decimal("50000"),
+        max_bot_capital_thb=Decimal("50000"),
+        paper_initial_balance_thb=Decimal("50000"),
+        trading_enabled=True,
+    )
+    patch = settings_service.recommended_patch(current, live_allowed=False)
+    merged = current.to_storage()
+    settings_service._deep_merge(merged, patch)
+    recommended = TradingSettings.model_validate(merged)
+
+    assert "allocated_capital_thb" not in patch
+    assert "trading_enabled" not in patch
+    assert recommended.trading_enabled is True
+    assert recommended.paper_policy.value == "AUTO"
+    assert recommended.live_policy.value == "LEGACY"
+    assert recommended.max_risk_per_trade_pct == Decimal("0.5")
+    assert recommended.take_profit.enabled is False
+    assert recommended.trailing_stop.activation_pct == Decimal("1.4000")
+    assert recommended.trailing_stop.profit_floor_pct == Decimal("0.6")
+
+
 def test_invalid_save_is_rejected_and_does_not_persist(db, session_factory):
     settings_service.ensure_initialised(db)
     db.commit()

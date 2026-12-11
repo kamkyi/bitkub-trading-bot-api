@@ -48,6 +48,13 @@ def build(session: Session, position: Position, price: Decimal | None, settings:
             return None
         return _s(q_money(entry + risk_unit * Decimal(profile[r_key])))
 
+    def net_level(percent_key: str) -> str | None:
+        value = profile.get(percent_key)
+        if value is None:
+            return None
+        cost = Decimal(plan.get("round_trip_cost_rate", "0"))
+        return _s(q_money(entry * (Decimal("1") + cost + Decimal(value) / Decimal("100"))))
+
     pending = order_state.active_orders(
         session, position.mode, intent="EXIT", position_id=position.id
     ) if position.is_open else []
@@ -96,14 +103,22 @@ def build(session: Session, position: Position, price: Decimal | None, settings:
         "reward_risk": plan.get("reward_risk"),
         "reference_target": plan.get("reference_target"),
         "take_profit": _s(position.take_profit_price),
-        "profit_protection_level": level("profit_lock_trigger_r"),
+        "profit_protection_level": net_level("net_profit_trigger_pct")
+        or level("profit_lock_trigger_r"),
+        "profit_floor_level": net_level("net_profit_floor_pct"),
         "partial_level": level("partial_trigger_r") if profile.get("partial_enabled") else None,
         "partial_fraction": profile.get("partial_fraction"),
         "partial_done": position.partial_tp_taken,
-        "trailing_activation_level": level("trail_trigger_r"),
+        "trailing_activation_level": net_level("net_profit_trigger_pct")
+        or level("trail_trigger_r"),
         "trailing_method": (
-            f"{profile['atr_trail_multiplier']} x ATR below the high (max "
-            f"{profile['max_trail_distance_pct']}%)" if adaptive and profile else None
+            f"{profile['trail_drawdown_pct']} percentage point(s) below the peak, "
+            f"never below the {profile['net_profit_floor_pct']}% estimated net floor"
+            if adaptive and profile.get("trail_drawdown_pct") is not None
+            else (
+                f"{profile['atr_trail_multiplier']} x ATR below the high (max "
+                f"{profile['max_trail_distance_pct']}%)" if adaptive and profile else None
+            )
         ),
         "trailing_active": position.trailing_active,
         "highest_price": _s(position.trailing_high_price),

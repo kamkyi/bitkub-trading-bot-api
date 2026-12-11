@@ -15,7 +15,7 @@ from typing import Any
 from app.core.enums import ExitPolicy, PolicyMode, TradingMode, VolatilityRegime
 from app.schemas.trading_settings import TradingSettings
 
-AUTO_POLICY_VERSION = "atr-auto-v1"
+AUTO_POLICY_VERSION = "atr-auto-v2-net-profit-trail"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +36,13 @@ class PolicyProfile:
     max_trail_distance_pct: Decimal
     min_reward_risk: Decimal
     trend_exit_enabled: bool
+    # Optional percentage-based AUTO exit. Percentages are NET of the frozen
+    # round-trip fee/slippage estimate. ``trail_drawdown_pct`` is measured in
+    # percentage points from entry, so a +9% peak with a 1% trail exits near
+    # +8%, matching the operator-facing rule.
+    net_profit_trigger_pct: Decimal | None = None
+    net_profit_floor_pct: Decimal | None = None
+    trail_drawdown_pct: Decimal | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: (str(v) if isinstance(v, Decimal) else v) for k, v in asdict(self).items()}
@@ -45,20 +52,30 @@ class PolicyProfile:
         decimals = {
             "atr_stop_multiplier", "atr_trail_multiplier", "size_multiplier", "profit_lock_trigger_r",
             "profit_lock_r", "partial_trigger_r", "partial_fraction", "trail_trigger_r",
-            "max_trail_distance_pct", "min_reward_risk",
+            "max_trail_distance_pct", "min_reward_risk", "net_profit_trigger_pct",
+            "net_profit_floor_pct", "trail_drawdown_pct",
         }
-        return cls(**{k: (Decimal(v) if k in decimals else v) for k, v in data.items()})
+        values = {k: (Decimal(v) if k in decimals and v is not None else v) for k, v in data.items()}
+        # Profiles are immutable per position. Old open positions intentionally
+        # keep the v1 R-based behavior when these newer keys are absent.
+        values.setdefault("net_profit_trigger_pct", None)
+        values.setdefault("net_profit_floor_pct", None)
+        values.setdefault("trail_drawdown_pct", None)
+        return cls(**values)
 
 
 # Exit parameters shared by every AUTO profile (in R = initial risk per unit).
 _AUTO_EXITS = {
     "profit_lock_trigger_r": Decimal("1.0"),
     "profit_lock_r": Decimal("0"),
-    "partial_enabled": True,
+    "partial_enabled": False,
     "partial_trigger_r": Decimal("1.5"),
     "partial_fraction": Decimal("0.33"),
     "trail_trigger_r": Decimal("2.0"),
     "trend_exit_enabled": True,
+    "net_profit_trigger_pct": Decimal("0.7"),
+    "net_profit_floor_pct": Decimal("0.6"),
+    "trail_drawdown_pct": Decimal("1.0"),
 }
 
 # (stop ATR x, trail ATR x, size multiplier, max trail distance %)

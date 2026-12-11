@@ -198,6 +198,74 @@ def save(
     return new_row, candidate
 
 
+def recommended_patch(current: TradingSettings, *, live_allowed: bool) -> dict[str, Any]:
+    """Reviewed, conservative defaults without changing capital or enabling trading.
+
+    The risk percentage is capped by the current daily-loss budget so applying
+    the preset can never create a settings object that fails its own hard risk
+    invariant. Environment-level LIVE switches remain authoritative.
+    """
+    daily_capacity_pct = (
+        current.daily_max_loss_thb / current.allocated_capital_thb * Decimal("100")
+    )
+    risk_pct = min(current.max_risk_per_trade_pct, Decimal("0.5"), daily_capacity_pct)
+    round_trip_cost_pct = (
+        current.trading_fee_rate + current.estimated_slippage_rate
+    ) * Decimal("200")
+    activation_pct = round_trip_cost_pct + Decimal("0.7")
+
+    return {
+        "position_sizing_mode": "RISK_BASED",
+        "max_risk_per_trade_pct": str(risk_pct),
+        "max_portfolio_exposure_pct": str(min(current.max_portfolio_exposure_pct, Decimal("40"))),
+        "max_simultaneous_positions": min(current.max_simultaneous_positions, 2),
+        "max_positions_per_symbol": 1,
+        "min_reward_risk": str(max(current.min_reward_risk, Decimal("1.5"))),
+        "stop_loss": {
+            "mode": "ATR",
+            "atr_multiplier": "1.8",
+            "max_stop_distance_pct": "6.0",
+        },
+        # AUTO has no fixed upside cap. These values are also a safe fallback
+        # for LEGACY positions/environments.
+        "take_profit": {
+            "enabled": False,
+            "partial_enabled": False,
+        },
+        "trailing_stop": {
+            "enabled": True,
+            "mode": "PERCENT",
+            "activation_pct": str(activation_pct),
+            "trail_pct": "1.0",
+            "breakeven_enabled": True,
+            "breakeven_trigger_pct": str(activation_pct),
+            "profit_floor_pct": "0.6",
+        },
+        "paper_policy": "AUTO",
+        "live_policy": "AUTO" if live_allowed else "LEGACY",
+        "risk_basis": "EQUITY",
+        "legacy_fee_inclusive_risk": True,
+        "legacy_enforce_entry_gates": True,
+        "min_signal_score": max(current.min_signal_score, 85),
+        "drawdown_protection": {
+            "enabled": True,
+            "tiers": [
+                {"min_drawdown_pct": "0", "risk_multiplier": "1.0"},
+                {"min_drawdown_pct": "3", "risk_multiplier": "0.7"},
+                {"min_drawdown_pct": "5", "risk_multiplier": "0.4"},
+            ],
+            "max_drawdown_pct": "8",
+            "latch_pause": True,
+        },
+        "profit_protection": {
+            "enabled": True,
+            "activation_ratio": "1.0",
+            "lock_in_ratio": "0.6",
+            "halt_new_entries_below_floor": True,
+        },
+    }
+
+
 def history(session: Session, limit: int = 50) -> list[BotSettings]:
     return list(
         session.execute(
